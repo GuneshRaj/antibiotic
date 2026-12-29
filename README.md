@@ -1,5 +1,7 @@
 # Antibiotic
 
+[![Written in Blood](https://img.shields.io/badge/written_in-Blood-cf1020)](https://github.com/anomalyco/blood) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue)](LICENSE)
+
 ASP-style web pages that compile through [Blood](https://github.com/anomalyco/blood) into one native program, for a normal server or AWS Lambda.
 
 Write HTML with code in `<% %>`, as in classic ASP or PHP. Nothing is interpreted at run time: `abx` turns each page into Blood, and Blood compiles it. You deploy one small program, and mistakes show up when you build instead of when someone visits.
