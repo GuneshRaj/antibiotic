@@ -1,0 +1,24 @@
+<%@ page title="Orders" methods="GET,POST" %>
+<%!
+@derive(sql.Row)
+struct Order { id: i64, customer: str, total: i64 }
+
+fn label(total: i64) -> str { if total > 100 { "big %> order" } else { "small" } }
+%>
+<%
+let min = std.num.parse_i64(Request.query("min") ?? "0") ?? 0
+let rows = sql"SELECT id, customer, total FROM orders WHERE total >= $min".query_as<Order>()?
+%>
+<html><body>
+<h1><%= Page.title %></h1>
+<%-- a server comment --%>
+<% if rows.len() == 0 { %>
+  <p>No orders.</p>
+<% } else { %>
+  <ul>
+  <% for o in rows { %>
+    <li class="<%= label(o.total) %>"><%= o.customer %>: <%= o.total %></li>
+  <% } %>
+  </ul>
+<% } %>
+</body></html>

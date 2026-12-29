@@ -1,0 +1,251 @@
+/// Settings, sessions and the request pipeline that both hosts share.
+namespace abx
+
+pub struct App {
+    pub dev: bool = false
+    /// Environment values named under [app] env in abx.toml, read once at start.
+    pub values: Vec<(str, str)> = []
+}
+
+/// A named environment value, or `None` when it is not set or not listed in abx.toml.
+pub fn App.env(a: App, name: str) -> Option<str> { pick(a.values, name) }
+pub fn App.is_dev(a: App) -> bool { a.dev }
+
+pub struct Route { pub id: u32, pub pattern: str, pub methods: str, pub csrf: bool, pub source: str }
+
+pub struct StaticFile { pub url: str, pub file: str, pub kind: str, pub tag: str }
+
+pub struct Settings {
+    pub app: App = App {}
+    pub routes: Vec<Route> = []
+    pub files: Vec<StaticFile> = []
+    /// Signs session cookies; empty when sessions are off.
+    pub secret: str = ""
+    pub session_days: u64 = 7
+    pub trust_proxy: bool = true
+    pub max_body: u64 = 1_048_576
+    /// Largest body the host can send; 0 for no limit.
+    pub max_reply: u64 = 0
+}
+
+/// The compiled pages. Generated code provides it; hosts call it from any thread.
+pub shareable service Site {
+    fn render(route: u32, Request: Request, mut Response: Response, mut Session: Session);
+}
+
+/// Values kept for one visitor in a signed cookie. Visitors can read it but not change it.
+pub struct Session { values: Vec<Session.Entry> = [], changed: bool = false }
+
+@derive(std.Json)
+struct Session.Entry { k: str, v: str }
+@derive(std.Json)
+struct Session.Stored { until: u64, values: Vec<Session.Entry> }
+
+const SESSION_COOKIE: str = "abx_session"
+
+pub fn Session.get(s: Session, key: str) -> Option<str> {
+    for e in s.values { if e.k == key { return .Some(e.v.clone()) } }
+    .None
+}
+pub fn Session.set(mut s: Session, key: str, value: str) {
+    s.remove(key)
+    s.values.push(Session.Entry { k: key.clone(), v: value.clone() })
+    s.changed = true
+}
+pub fn Session.remove(mut s: Session, key: str) {
+    let kept: Vec<Session.Entry> = []
+    for e in s.values { if e.k != key { kept.push(Session.Entry { k: e.k.clone(), v: e.v.clone() }) } else { s.changed = true } }
+    s.values = move kept
+}
+pub fn Session.clear(mut s: Session) { s.values = []; s.changed = true }
+
+fn now_secs() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000_000).to_u64() }
+
+fn load_session(req: Request, set: Settings) -> Session needs { std.sys.Clock } {
+    if set.secret.len() == 0 { return Session {} }
+    let .Some(raw) = req.cookie(SESSION_COOKIE) else { return Session {} }
+    let .Some(text) = http.Cookie.verify(std.bytes.of_str(set.secret).view_of(), raw) else { return Session {} }
+    let stored = std.json.decode<Session.Stored>(text) catch { _ => return Session {} }
+    if stored.until < now_secs() { return Session {} }
+    Session { values: stored.values }
+}
+
+fn save_session(s: Session, set: Settings, mut res: Response) needs { std.sys.Clock } {
+    if !s.changed || set.secret.len() == 0 { return }
+    if s.values.len() == 0 { res.clear_cookie(SESSION_COOKIE); return }
+    let age = set.session_days * 86_400
+    let kept: Vec<Session.Entry> = []
+    for e in s.values { kept.push(Session.Entry { k: e.k.clone(), v: e.v.clone() }) }
+    let signed = http.Cookie.sign(std.bytes.of_str(set.secret).view_of(), std.json.encode(Session.Stored { until: now_secs() + age, values: kept }))
+    if signed.len() > 3_800 {
+        res.page_failed("", "the session holds too much for a cookie: keep it under about 1,800 characters")
+        return
+    }
+    let _ = res.cookie(SESSION_COOKIE, signed, CookieOptions { max_age: .Some(age) })
+}
+
+/// The route for `path`, with its URL parameters. Fixed parts win over `{name}` parts.
+pub fn match_route(routes: Vec<Route>, path: str) -> Option<(u64, Vec<(str, str)>)> {
+    let want = segments(path)
+    let best: Option<(u64, Vec<(str, str)>)> = .None
+    let best_score: str = ""
+    for i in 0..routes.len() {
+        let have = segments(routes[i].pattern)
+        if have.len() != want.len() { continue }
+        let params: Vec<(str, str)> = []
+        // One character per part: "1" fixed, "0" parameter. Text order prefers earlier fixed parts.
+        let score = "."
+        let ok = true
+        for k in 0..have.len() {
+            if have[k].starts_with("{") && want[k].len() > 0 {
+                params.push((have[k][1..have[k].len() - 1].clone(), want[k].clone()))
+                score.push("0")
+            } else if have[k] == want[k] {
+                score.push("1")
+            } else { ok = false; break }
+        }
+        if ok && (best is .None || score > best_score) {
+            best = .Some((i, params))
+            best_score = score
+        }
+    }
+    best
+}
+
+fn segments(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        // A slash at either end makes no part.
+        if parts[i].len() == 0 && (i == 0 || i + 1 == parts.len()) { continue }
+        out.push(parts[i].clone())
+    }
+    out
+}
+
+/// Whether a request that carries a session came from this site's own pages.
+fn same_site(req: Request) -> bool {
+    if req.header("sec-fetch-site") is .Some(from) { return from == "same-origin" || from == "none" }
+    let host = req.header("host") ?? ""
+    match req.header("origin") {
+        .Some(o) => host.len() > 0 && (o == "https://$host" || o == "http://$host")
+        .None => false
+    }
+}
+
+/// Answers one request: routing, static files, sessions, the page and its error page.
+pub fn handle(move req: Request, set: Settings) -> Response needs { Site, std.sys.Clock, std.sys.Fs } {
+    let res = Response.new(set.app)
+    let is_head = req.verb == "HEAD"
+    let verb = if is_head { "GET" } else { req.verb.clone() }
+    if req.malformed {
+        res.plain_error(400)
+    } else if req.content.len() > set.max_body {
+        res.plain_error(413)
+    } else if match_route(set.routes, req.url_path) is .Some(hit) {
+        let r = set.routes[hit.0].clone_route()
+        let allowed = r.methods.split(",")
+        req.params = hit.1.clone()
+        if !allowed.contains(verb) {
+            res.plain_error(405)
+            res.header("allow", if allowed.contains("GET") { "${std.text.join(allowed, ", ")}, HEAD" } else { std.text.join(allowed, ", ") })
+        } else if r.csrf && verb != "GET" && verb != "OPTIONS" && req.cookie(SESSION_COOKIE) is .Some && !same_site(req) {
+            res.plain_error(403)
+        } else {
+            let session = load_session(req, set)
+            Site.render(r.id, req, mut res, mut session)
+            if !(res.stage is .Failed) { save_session(session, set, mut res) }
+        }
+    } else if (verb == "GET") && send_file(req, set, mut res) {
+    } else {
+        res.plain_error(404)
+    }
+    if res.stage is .Failed {
+        let detail = if set.app.dev { res.fault.clone() } else { "" }
+        res.content = std.bytes.of_str(error_page(res.code, detail, req.request_id))
+        res.header("cache-control", "no-store")
+    }
+    if set.max_reply > 0 && res.content.len() > set.max_reply {
+        res.fault = "${req.url_path}: the answer is ${res.content.len()} bytes, over this host's limit of ${set.max_reply}"
+        res.plain_error(500)
+    }
+    if pick(res.headers, "x-content-type-options") is .None { res.header("x-content-type-options", "nosniff") }
+    res
+}
+
+fn Route.clone_route(r: Route) -> Route {
+    Route { id: r.id, pattern: r.pattern.clone(), methods: r.methods.clone(), csrf: r.csrf, source: r.source.clone() }
+}
+
+fn send_file(req: Request, set: Settings, mut res: Response) -> bool needs { std.sys.Fs } {
+    for f in set.files {
+        if f.url != req.url_path { continue }
+        if req.header("if-none-match") is .Some(t) {
+            if t == f.tag { res.answer(304, "", []); res.header("etag", f.tag); return true }
+        }
+        let bytes = std.sys.Fs.read(f.file) catch { _ => return false }
+        res.answer(200, f.kind, move bytes)
+        res.header("etag", f.tag)
+        res.header("cache-control", "public, max-age=300")
+        return true
+    }
+    false
+}
+
+/// Lists the files under `dir` once at start. Only these can ever be served, so a URL never
+/// becomes a file path. Names that start with `.` are skipped.
+pub fn list_files(dir: str) -> Vec<StaticFile> needs { std.sys.Fs } {
+    let out: Vec<StaticFile> = []
+    list_into(dir, "", mut out)
+    out
+}
+
+fn list_into(dir: str, under: str, mut out: Vec<StaticFile>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list("$dir$under") ?? return
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let at = "$under/${e.name}"
+        let st = std.sys.Fs.stat("$dir$at") ?? continue
+        match st.kind {
+            .Dir => { list_into(dir, at, mut out) }
+            .File => { out.push(StaticFile { url: at.clone(), file: "$dir$at", kind: content_type(at), tag: "\"${st.len}-${st.modified.ns}\"" }) }
+            _ => {}
+        }
+    }
+}
+
+pub fn content_type(path: str) -> str {
+    let dot = path.split(".")
+    match std.text.ascii_lower_str(dot[dot.len() - 1]) {
+        "html" | "htm" => "text/html; charset=utf-8", "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8", "json" | "map" => "application/json",
+        "txt" => "text/plain; charset=utf-8", "svg" => "image/svg+xml", "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg", "gif" => "image/gif", "webp" => "image/webp", "avif" => "image/avif",
+        "ico" => "image/x-icon", "woff2" => "font/woff2", "woff" => "font/woff", "pdf" => "application/pdf",
+        "xml" => "application/xml", "wasm" => "application/wasm", "mp4" => "video/mp4", "webmanifest" => "application/manifest+json",
+        _ => "application/octet-stream",
+    }
+}
+
+@derive(std.Json)
+struct LogLine { time: str, id: str, method: str, path: str, status: u16, ms: f64, error: str }
+
+/// One JSON line per request. Query strings and form values are left out on purpose.
+pub fn log_request(id: str, method: str, path: str, status: u16, started: u64, fault: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let ms = (std.sys.Clock.now() - started).to_f64() / 1_000_000.0
+    let at = std.time.format_rfc3339(std.sys.Clock.wall())
+    std.sys.Stdio.eprintln(std.json.encode(LogLine { time: at, id: id.clone(), method: method.clone(), path: path.clone(), status, ms, error: fault.clone() }))
+}
+
+/// Decodes `%41` in a path. `None` for a malformed escape, a hidden slash or a control character.
+pub fn decode_path(raw: str) -> Option<str> {
+    let parts: Vec<str> = []
+    for p in raw.split("/") {
+        let d = ""
+        std.url.decode_segment(p, mut d) catch { _ => return .None }
+        if d.contains("/") || d == ".." || d == "." { return .None }
+        for i in 0..d.len() { if d.byte(i) < 32 || d.byte(i) == 127 { return .None } }
+        parts.push(d)
+    }
+    .Some(std.text.join(parts, "/"))
+}

@@ -1,0 +1,51 @@
+namespace spike.lambda
+
+@derive(std.Json)
+struct Reply { statusCode: u16, headers: std.json.Value, body: str, isBase64Encoded: bool }
+
+fn text_of(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { if x.as_str() is .Some(s) { return s } }
+    ""
+}
+
+fn method_of(s: str) -> http.Method {
+    match s { "POST" => .Post, "PUT" => .Put, "DELETE" => .Delete, "PATCH" => .Patch, "HEAD" => .Head, _ => .Get }
+}
+
+pub fn answer(event: str) -> str needs { http.App } fails { std.json.Bad, std.Malformed } {
+    let ev = std.json.Value.parse(event)?
+    let method = "GET"
+    if ev.get_view("requestContext") is .Some(rc) {
+        if rc.get_view("http") is .Some(h) { method = text_of(h, "method") }
+    }
+    let q = text_of(ev, "rawQueryString")
+    let target = text_of(ev, "rawPath")
+    if q.len() > 0 { target.push("?"); target.push(q) }
+    let body = text_of(ev, "body")
+    if ev.get_view("isBase64Encoded") is .Some(b) {
+        if b.as_bool() is .Some(yes) { if yes {
+            body = std.text.from_utf8(std.enc.base64_decode_vec(std.bytes.of_str(body), .Standard)?)?
+        } }
+    }
+    let r = http.call(method_of(method), target, "", body)
+    let ct = r.header("content-type") ?? "text/html; charset=utf-8"
+    std.json.encode(Reply {
+        statusCode: r.status,
+        headers: std.json.Value.parse("{\"content-type\":${std.json.encode(ct)}}")?,
+        body: std.enc.base64_str(r.body.as_bytes(), .Standard),
+        isBase64Encoded: true,
+    })
+}
+
+pub fn main() fails { http.ClientError, http.InvalidHeader, std.json.Bad, std.Malformed, std.NotFound } {
+    provide { std.sys.Host, spike.Site.Pages, spike.App.Site, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let api = std.os.env("AWS_LAMBDA_RUNTIME_API")?
+        let base = "http://$api/2018-06-01/runtime/invocation"
+        while true {
+            let next = http.Client.execute(http.ClientRequest.get("$base/next").with_timeout(http.ClientTimeout { connect_ms: 0, headers_ms: 0, total_ms: 0, idle_ms: 0 }))?
+            let id = next.headers.get("lambda-runtime-aws-request-id") ?? ""
+            let out = answer(next.text()?)?
+            let _ = http.Client.execute(http.ClientRequest.post("$base/$id/response").with_json_body(out))?
+        }
+    }
+}

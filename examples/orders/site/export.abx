@@ -1,0 +1,7 @@
+<%@ page type="text" %>
+<%@ include file="_schema.abx" %>
+<% Response.header("content-type", "text/csv; charset=utf-8") -%>
+customer,total
+<% for o in sql"SELECT id, customer, total, state FROM orders ORDER BY id".query_as<Order>()? { -%>
+"<%= o.customer.replace("\"", "\"\"") %>",<%= o.total %>
+<% } -%>

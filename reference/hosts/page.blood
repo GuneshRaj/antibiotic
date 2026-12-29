@@ -1,0 +1,75 @@
+namespace spike
+
+/// What the transpiler would emit for orders.bld
+pub fn page_orders(mut out: html.Interpolator, name: str, link: str, items: Vec<str>) {
+    out.lit("<!DOCTYPE html>\n<html><head><title>")
+    out.val(name)
+    out.lit("</title></head><body>\n<h1>Hello ")
+    out.val(name)
+    out.lit("</h1>\n<a href=\"")
+    out.val(link)
+    out.lit("\">link</a>\n")
+    if items.len() > 0 {
+        out.lit("<ul>\n")
+        for it in items {
+            out.lit("  <li title=\"")
+            out.val(it)
+            out.lit("\">")
+            out.val(it)
+            out.lit("</li>\n")
+        }
+        out.lit("</ul>\n")
+    } else {
+        out.lit("<p>None</p>\n")
+    }
+    out.lit("<script>const n = \"")
+    out.val(name)
+    out.lit("\", m = ")
+    out.val(html.json(items))
+    out.lit(";</script>\n</body></html>\n")
+}
+
+pub layer App.Site: http.App needs { Site } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/orders", 0)?
+        b.add(.Post, "/orders", 1)?
+        b.add(.Get, "/boom", 2)?
+        b.add(.Get, "/slow", 3)?
+    }
+    fn handle(mut req: http.Request) -> http.Response { Site.serve(mut req) }
+}
+
+pub shareable service Site { fn serve(mut req: http.Request) -> http.Response; }
+
+pub layer Site.Pages: Site {
+    fn serve(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(a) { return a }
+        if req.route_id == 2 {
+            let v: Vec<u64> = []
+            let i = req.query().len
+            return http.Response.text(200, "${v[i]}")
+        }
+        if req.route_id == 3 {
+            let x: u64 = req.query().len + 7
+            for i in 0..1_500_000_000u64 { x = std.u64.wrapping_add(std.u64.wrapping_mul(x, 6364136223846793005), i ^ (x >> 7)) }
+            return http.Response.text(200, "$x")
+        }
+        let raw = std.bytes.to_str(if req.route_id == 1 { req.body_bytes() } else { req.query() }) ?? ""
+        let f = http.Form.parse(raw)
+        let name = http.Form.get_cloned(f, "name") ?? "world"
+        let link = http.Form.get_cloned(f, "link") ?? "/"
+        let items: Vec<str> = []
+        for kv in f { if kv.0 == "item" { items.push(kv.1.clone()) } }
+        let out = html.begin(8, 512)
+        page_orders(mut out, name, link, items)
+        let body = try { out.finish_strict()? } catch { e => { return http.Response.text(500, "render: $e") } }
+        http.Response.html(200, move body)
+    }
+}
+
+test "escapes per context" {
+    provide { Site.Pages, App.Site } {
+        let r = http.call(.Get, "/orders?name=%3Cb%3E%22x&item=a%26b")
+        assert r.status == 200
+    }
+}

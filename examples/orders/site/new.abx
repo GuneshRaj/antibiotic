@@ -1,0 +1,26 @@
+<%@ page title="New order" methods="GET,POST" layout="/_layout.abx" %>
+<%@ include file="_schema.abx" %>
+<%
+if Session.get("user") is .None { Response.redirect("/login"); return }
+let customer = (Request.form("customer") ?? "").trim()
+let total = std.num.parse_i64(Request.form("total") ?? "") ?? 0
+let message = ""
+if Request.is_post() {
+    if customer.len() == 0 || total <= 0 {
+        message = "Give a customer and a total above zero."
+        Response.status(422)
+    } else {
+        ready()?
+        sql"INSERT INTO orders(customer, total) VALUES($customer, $total)".exec()?
+        Response.redirect("/")
+        return
+    }
+}
+%>
+<h1>New order</h1>
+<% if message.len() > 0 { %><p role="alert"><%= message %></p><% } %>
+<form method="post">
+  <p><label>Customer <input name="customer" value="<%= customer %>"></label></p>
+  <p><label>Total <input name="total" value="<%= Request.form("total") ?? "" %>"></label></p>
+  <button>Save</button>
+</form>

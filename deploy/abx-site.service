@@ -1,0 +1,22 @@
+# /etc/systemd/system/my-site.service
+[Unit]
+Description=Antibiotic site
+After=network.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/srv/my-site/my-site
+WorkingDirectory=/srv/my-site
+# Secrets such as ABX_SECRET and DATABASE_URL, one NAME=value per line, readable by root only.
+EnvironmentFile=-/etc/my-site.env
+User=www-data
+# A page that crashes stops the program, so it must come back by itself.
+Restart=always
+RestartSec=200ms
+NoNewPrivileges=true
+ProtectSystem=strict
+# Only needed for a SQLite database in this folder.
+ReadWritePaths=/srv/my-site
+
+[Install]
+WantedBy=multi-user.target

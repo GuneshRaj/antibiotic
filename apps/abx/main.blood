@@ -1,0 +1,376 @@
+/// The abx command: new, check, build, dev, routes, explain and doctor.
+namespace abx_cli
+
+const USAGE: str = "abx: ASP-style pages, compiled through Blood
+
+  abx new <name>       make a project
+  abx check            find mistakes without building
+  abx dev              build, serve, and rebuild when a file changes
+  abx build            build the web server into dist/
+  abx build --target lambda [--arch arm64|x64] [--glibc]
+                       build dist/lambda.zip for AWS Lambda
+  abx routes           list the URLs
+  abx explain <place>  turn app/pages/x.blood:12 from a log into a page line
+  abx doctor           check the tools abx needs
+"
+
+/// What the compiler accepted.
+struct Checked { project: Project, sources: Vec<abx_compiler.Source>, site: abx_compiler.Site }
+
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(text) ?? () }
+fn complain(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+fn tool() -> str needs { std.sys.Env } { std.sys.Env.var("BLOOD") ?? "blood" }
+
+fn blood(args: Vec<str>) -> std.sys.Output needs { std.sys.Env, std.sys.Process } fails { Stop } {
+    let cmd = std.sys.command(tool())
+    cmd.args = args.clone()
+    cmd.cwd = WORK
+    std.sys.Process.run_status(cmd) catch { _ => fail stop("cannot run `${tool()}`: install Blood $BLOOD_VERSION, or set BLOOD to its path. Try: abx doctor") }
+}
+
+fn worked(o: std.sys.Output) -> bool { o.status is .Code(c) && c == 0 }
+
+fn fingerprint(s: str) -> str {
+    let h: u64 = 14_695_981_039_346_656_037
+    for i in 0..s.len() { h = std.u64.wrapping_mul(h ^ s.byte(i).to_u64(), 1_099_511_628_211) }
+    "$h-${s.len()}"
+}
+
+fn compile(p: Project, sources: Vec<abx_compiler.Source>, catching: Vec<(str, abx_compiler.Catch)>) -> abx_compiler.Site {
+    abx_compiler.compile_site(sources, abx_compiler.Options { db: !(p.db is .Absent), sessions: p.sessions }, catching)
+}
+
+/// Transpiles and type-checks. Prints every problem; `None` when something stops the build.
+fn check() -> Option<Checked> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let p = read_project()?
+    let sources = read_sources(p.root)?
+    let site = compile(p, sources, [])
+    let bad = false
+    for x in site.problems {
+        if x.is_error() { bad = true }
+        let f = Finding { file: x.file.clone(), line: x.line, col: x.col, code: x.code.clone(), message: x.message.clone(), ours: false }
+        complain(show(p.root, sources, f, !x.is_error()))
+    }
+    if bad { return .None }
+
+    // How each page may fail was worked out last time; reuse it for pages that did not change.
+    let prints: Vec<(str, str)> = []
+    for u in site.units { prints.push((u.name.clone(), fingerprint(u.blood))) }
+    let known = (std.sys.Fs.read_text("$WORK/catch.txt") ?? "").lines()
+    let catching: Vec<(str, abx_compiler.Catch)> = []
+    for x in prints {
+        let start = "${x.0} ${x.1} "
+        for k in known {
+            if k.starts_with(start) { catching.push((x.0.clone(), read_catch_note(k[start.len()..k.len()].clone()))) }
+        }
+    }
+    if catching.len() > 0 { site = compile(p, sources, catching) }
+    write_workspace(p, site)?
+    lock(p)?
+
+    let rounds: u64 = 0
+    while true {
+        let run = blood(["--json", "check"])?
+        if worked(run) { break }
+        let messages = messages_in(run.stdout)
+        if messages.len() == 0 { fail stop("Blood stopped without saying why:\n${run.stdout}${run.stderr}") }
+        let changed = false
+        for m in messages { if fix_catch(site, m, mut catching) { changed = true } }
+        rounds += 1
+        if changed && rounds < 12 {
+            site = compile(p, sources, catching)
+            write_workspace(p, site)?
+            continue
+        }
+        // A broken page also breaks the generated code that calls it; report only the page.
+        let shown: Vec<str> = []
+        for ours in [false, true] {
+            if ours && shown.len() > 0 { break }
+            for m in messages {
+                let f = explain(site, m)
+                if f.ours != ours { continue }
+                let line = show(p.root, sources, f, false)
+                if !shown.contains(line) { complain(line); shown.push(line) }
+            }
+        }
+        if shown.len() == 0 { for m in messages { complain(m) } }
+        return .None
+    }
+    let notes = ""
+    for x in prints {
+        for c in catching {
+            if c.0 == x.0 { notes.push("${x.0} ${x.1} ${catch_note(c.1)}\n") }
+        }
+    }
+    put("$WORK/catch.txt", notes)?
+    .Some(Checked { project: p, sources, site })
+}
+
+fn messages_in(json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let doc = std.json.Value.parse(json) ?? return out
+    if doc.get_view("diagnostics") is .Some(list) {
+        for i in 0..list.len() { if list.at_view(i) is .Some(m) { if m.as_str() is .Some(s) { out.push(s) } } }
+    }
+    if out.len() == 0 { if doc.get_view("message") is .Some(m) { if m.as_str() is .Some(s) { out.push(s) } } }
+    out
+}
+
+/// Pins package versions. Downloads Blood's packages the first time.
+fn lock(p: Project) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let want = "${package_text(p)}${workspace_text(p)}"
+    let have = std.sys.Fs.read_text("$WORK/locked.txt") ?? ""
+    if have == want && (std.sys.Fs.exists("$WORK/package.lock") ?? false) { return }
+    complain("abx: fetching Blood packages")
+    let run = blood(["pkg", "lock"])?
+    if !worked(run) { fail stop("could not fetch Blood's packages:\n${run.stdout}${run.stderr}") }
+    put("$WORK/locked.txt", want)?
+}
+
+fn copy_public(p: Project, to: str) needs { std.sys.Fs } fails { Stop } {
+    if std.sys.Fs.exists(to) ?? false { std.sys.Fs.remove_tree(to) catch { _ => fail stop("cannot replace `$to`") } }
+    if std.sys.Fs.exists(p.public) ?? false { copy_folder(p.public, to)? }
+}
+
+fn copy_folder(from: str, to: str) needs { std.sys.Fs } fails { Stop } {
+    std.sys.Fs.make_dir_all(to) catch { _ => fail stop("cannot make the folder `$to`") }
+    let entries = std.sys.Fs.list(from) catch { _ => fail stop("cannot read the folder `$from`") }
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        match e.kind {
+            .Dir => { copy_folder("$from/${e.name}", "$to/${e.name}")? }
+            .File => {
+                let bytes = std.sys.Fs.read("$from/${e.name}") catch { _ => fail stop("cannot read `$from/${e.name}`") }
+                std.sys.Fs.write("$to/${e.name}", bytes) catch { _ => fail stop("cannot write `$to/${e.name}`") }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn build(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let target = "server"
+    let arch = ""
+    let glibc = false
+    let i: u64 = 0
+    while i < args.len() {
+        let next = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        match args[i] {
+            "--target" => { target = next; i += 1 }
+            "--arch" => { arch = next; i += 1 }
+            "--glibc" => { glibc = true }
+            other => { fail stop("abx build does not take `$other`") }
+        }
+        i += 1
+    }
+    if target != "server" && target != "lambda" { fail stop("--target must be server or lambda") }
+    if arch != "" && arch != "arm64" && arch != "x64" { fail stop("--arch must be arm64 or x64") }
+    let .Some(c) = check()? else { return 1 }
+    let p = c.project
+    std.sys.Fs.make_dir_all("dist") catch { _ => fail stop("cannot make the folder dist") }
+    if target == "server" {
+        let cmd: Vec<str> = ["build", "app.server.main", "-o", "../dist/${p.name}"]
+        if arch != "" { cmd.push("--target"); cmd.push("linux-$arch") }
+        compile_program(cmd)?
+        copy_public(p, "dist/public")?
+        say("built dist/${p.name}\nrun it with: ./dist/${p.name}\n")
+        return 0
+    }
+    if arch == "" { arch = p.arch.clone() }
+    let cpu = if arch == "arm64" { "aarch64" } else { "x86_64" }
+    let stage = "$WORK/lambda"
+    if std.sys.Fs.exists(stage) ?? false { std.sys.Fs.remove_tree(stage) ?? () }
+    std.sys.Fs.make_dir_all(stage) catch { _ => fail stop("cannot make the folder $stage") }
+    compile_program(["build", "app.lambda.main", "-o", "lambda/bootstrap", "--target", "$cpu-unknown-linux-${if glibc { "gnu" } else { "musl" }}"])?
+    copy_public(p, "$stage/public")?
+    std.sys.Fs.remove("dist/lambda.zip") ?? ()
+    let zip = std.sys.command("zip")
+    zip.cwd = stage
+    zip.args = ["-q", "-9", "-r", "../../dist/lambda.zip", "."]
+    let z = std.sys.Process.run_status(zip) catch { _ => fail stop("cannot run `zip`: install it and try again") }
+    if !worked(z) { fail stop("zip failed: ${z.stdout}${z.stderr}") }
+    put("dist/template.yaml", sam_template(p, arch))?
+    say("built dist/lambda.zip for $arch, and dist/template.yaml\n")
+    0
+}
+
+fn compile_program(args: Vec<str>) needs { std.sys.Env, std.sys.Process } fails { Stop } {
+    let run = blood(args)?
+    if worked(run) { return }
+    let text = "${run.stdout}${run.stderr}"
+    let hint = if text.contains("musl") || text.contains("sysroot") || text.contains("ld") {
+        "\nBuilding for another system needs its C library here. Run this inside a Linux container of the same architecture with musl-dev, or see docs/deploy.md."
+    } else { "" }
+    fail stop("Blood could not build the program:\n$text$hint")
+}
+
+/// A summary of every file that affects the site; it changes when any of them does.
+fn snapshot(dir: str, mut out: str) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? return
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let at = "$dir/${e.name}"
+        if e.kind is .Dir { snapshot(at, mut out); continue }
+        let st = std.sys.Fs.stat(at) ?? continue
+        out.push("$at ${st.len} ${st.modified.ns}\n")
+    }
+}
+
+fn state() -> str needs { std.sys.Fs } {
+    let out = ""
+    let p = read_project() ?? Project {}
+    snapshot(p.root, mut out)
+    snapshot(p.public, mut out)
+    let st = std.sys.Fs.stat("abx.toml") catch { _ => return out }
+    out.push("${st.len} ${st.modified.ns}")
+    out
+}
+
+fn start(program: str, p: Project) -> std.sys.IoChild needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    let env: Vec<str> = []
+    for e in std.sys.Env.vars_bytes() {
+        let name = e.key.to_str() ?? continue
+        if name == "ABX_DEV" || name == "ABX_PUBLIC" { continue }
+        env.push("$name=${e.value.to_str() ?? continue}")
+    }
+    env.push("ABX_DEV=1")
+    env.push("ABX_PUBLIC=${p.public}")
+    cmd.env = .Some(env)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+}
+
+fn dev() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals } fails { Stop, std.sys.IoError } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let seen = ""
+    let turn: u64 = 0
+    let next: Option<(str, Project)> = .None
+    while true {
+        match std.mem.take(mut next) {
+            .Some(r) => {
+                next = serve(r.0, r.1, signals, mut seen, mut turn)?
+                if next is .None { return 0 }
+            }
+            .None => {
+                next = on_change(mut seen, mut turn)
+                if next is .None && std.sys.Signals.wait(signals, .Some(300_000_000))? is .Some { return 0 }
+            }
+        }
+    }
+    0
+}
+
+/// Runs one good version until a newer one is ready, and answers that one; `None` means stop. A
+/// page with a mistake in it leaves the good version running.
+fn serve(program: str, p: Project, signals: std.sys.SignalWatcher, mut seen: str, mut turn: u64) -> Option<(str, Project)>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Signals } fails { std.sys.IoError }
+{
+    let child = start(program, p)?
+    defer child.abort()
+    while std.sys.Signals.wait(signals, .Some(300_000_000))? is .None {
+        let next = on_change(mut seen, mut turn)
+        if next is .Some { return next }
+    }
+    .None
+}
+
+/// Rebuilds when a file changed since `seen`. `None` when nothing changed or the build failed.
+fn on_change(mut seen: str, mut turn: u64) -> Option<(str, Project)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let now = state()
+    if now == seen { return .None }
+    seen = now
+    let ready = try { rebuild(turn)? } catch { Stop { message } => { complain("abx: $message"); .None } }
+    if ready is .None { complain("abx: waiting for a fix; the last good version keeps running if there was one") } else { turn += 1 }
+    ready
+}
+
+fn rebuild(turn: u64) -> Option<(str, Project)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    let .Some(c) = check()? else { return .None }
+    // Two names, because a running program's file cannot be replaced.
+    let name = if turn % 2 == 0 { "dev-a" } else { "dev-b" }
+    compile_program(["build", "app.server.main", "--dev", "-o", name.clone()])?
+    .Some(("$WORK/$name", c.project))
+}
+
+fn new(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    if args.len() != 1 { fail stop("give the new project a name: abx new my-site") }
+    let name = args[0].clone()
+    let ok = name.len() > 0 && !name.starts_with("-")
+    for i in 0..name.len() { let c = name.byte(i); if !(abx_compiler.is_word(c) && c < 128) && c != '-' { ok = false } }
+    if !ok { fail stop("use letters, digits, - and _ in the name") }
+    if std.sys.Fs.exists(name) ?? true { fail stop("`$name` already exists") }
+    for f in new_files(name) { put("$name/${f.0}", f.1)? }
+    say("made $name\n\n  cd $name\n  abx dev\n\nthen open http://localhost:8080\n")
+    0
+}
+
+fn routes() -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Stop } {
+    let p = read_project()?
+    let site = compile(p, read_sources(p.root)?, [])
+    let wide: u64 = 0
+    for r in site.routes { wide = std.num.max(wide, r.pattern.len()) }
+    for r in site.routes {
+        let pad = ""
+        for _ in r.pattern.len()..wide + 2 { pad.push(" ") }
+        say("${r.pattern}$pad${std.text.join(r.methods, ",")}  ${p.root}/${r.source}\n")
+    }
+    0
+}
+
+fn explain_place(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Stop } {
+    if args.len() != 1 { fail stop("give a place from a log: abx explain app/pages/p_index.blood:12") }
+    let .Some(c) = check()? else { return 1 }
+    let parts = args[0].split(":")
+    let line = if parts.len() > 1 { std.num.parse_u64(parts[1]) ?? 0 } else { 0 }
+    let col = if parts.len() > 2 { std.num.parse_u64(parts[2]) ?? 1 } else { 1 }
+    for u in c.site.units {
+        if !parts[0].ends_with("${u.name}.blood") { continue }
+        if abx_compiler.map_back(u, line, col) is .Some(at) {
+            say("${c.project.root}/${at.0}:${at.1}\n")
+            return 0
+        }
+    }
+    fail stop("that place is not a line of a page")
+}
+
+fn doctor() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let missing = false
+    let tools: Vec<(str, str, str)> = [
+        (tool(), "--version", "install Blood $BLOOD_VERSION"), ("clang", "--version", "install Clang 16 or newer"),
+        ("zip", "-v", "needed only for Lambda builds"),
+    ]
+    for t in tools {
+        let cmd = std.sys.command(t.0)
+        cmd.args = [t.1.clone()]
+        let found = try { let o = std.sys.Process.run_status(cmd)?; if worked(o) { o.stdout.split("\n")[0].clone() } else { "" } } catch { _ => "" }
+        if found.len() > 0 { say("ok       ${t.0}: $found\n") } else { missing = true; say("missing  ${t.0}: ${t.2}\n") }
+        if t.0 == tool() && found.len() > 0 && !found.contains(BLOOD_VERSION) { say("         abx pins Blood $BLOOD_VERSION. If a build asks for it, run: blood toolchain install $BLOOD_VERSION\n") }
+    }
+    if missing { 1 } else { 0 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let rest = if args.len() > 0 { args.slice(1, args.len()) } else { [] }
+        try {
+            match if args.len() > 0 { args[0].clone() } else { "help" } {
+                "new" => new(rest)?
+                "check" => if check()? is .Some { say("no errors\n"); 0 } else { 1 }
+                "build" => build(rest)?
+                "dev" => dev()?
+                "routes" => routes()?
+                "explain" => explain_place(rest)?
+                "doctor" => doctor()
+                "version" | "--version" => { say("abx $VERSION (Blood $BLOOD_VERSION)\n"); 0 }
+                "help" | "--help" | "-h" => { say(USAGE); 0 }
+                other => { complain("abx: there is no command `$other`\n\n$USAGE"); 2 }
+            }
+        } catch {
+            Stop { message } => { complain("abx: $message"); 2 }
+            std.sys.IoError { path, kind } => { complain("abx: $kind $path"); 2 }
+        }
+    }
+}

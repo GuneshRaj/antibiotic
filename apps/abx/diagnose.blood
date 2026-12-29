@@ -1,0 +1,151 @@
+/// Turns the Blood compiler's messages into messages about pages.
+namespace abx_cli
+
+pub struct Finding { pub file: str, pub line: u64, pub col: u64, pub code: str, pub message: str, pub ours: bool }
+
+/// Pulls the first `--> file:line:col` out of one compiler message.
+fn place_of(message: str) -> Option<(str, u64, u64)> {
+    for raw in message.split("\n") {
+        let line = raw.trim().clone()
+        if !line.starts_with("--> ") { continue }
+        let place = line[4..line.len()].clone()
+        let parts = place.split(":")
+        let n = parts.len()
+        if n < 3 { return .None }
+        let row = std.num.parse_u64(parts[n - 2]) ?? return .None
+        let col = std.num.parse_u64(parts[n - 1]) ?? return .None
+        return .Some((std.text.join(parts.slice(0, n - 2), ":"), row, col))
+    }
+    .None
+}
+
+/// The readable part of `[check] rejected some_code: text (symbol) at file:1:2 (expr 3)`.
+fn text_of(message: str) -> (str, str) {
+    let first = message.split("\n")[0].clone()
+    let start = if first.starts_with("[") { (first.find("] ") ?? 0) + 2 } else { 0 }
+    let rest = first[start..first.len()].clone()
+    for word in ["rejected ", "unsupported "] { if rest.starts_with(word) { rest = rest[word.len()..rest.len()].clone() } }
+    let code = ""
+    let colon = rest.find(": ") ?? 0
+    if colon > 0 && !rest[0..colon].contains(" ") {
+        code = rest[0..colon].clone()
+        rest = rest[colon + 2..rest.len()].clone()
+    }
+    // Drop the generated symbol and place: " (site.p_x.render) at app/pages/...".
+    let cut = rest.len()
+    let from: u64 = 0
+    while true {
+        let at = rest.find_from(" (", from) ?? break
+        let tail = rest[at..rest.len()].clone()
+        let close = tail.find(") at ") ?? break
+        if !tail[2..close].contains(" ") { cut = at; break }
+        from = at + 2
+    }
+    (code, rest[0..cut].clone())
+}
+
+/// `message` as a finding in a page, or in generated code when no page line caused it.
+pub fn explain(site: abx_compiler.Site, message: str) -> Finding {
+    let (code, text) = text_of(message)
+    let f = Finding { file: "", line: 0, col: 0, code, message: text, ours: true }
+    if place_of(message) is .Some(at) {
+        f.file = at.0.clone()
+        f.line = at.1
+        f.col = at.2
+        for u in site.units {
+            if !at.0.ends_with("/${u.name}.blood") { continue }
+            if abx_compiler.map_back(u, at.1, at.2) is .Some(src) {
+                f.file = src.0.clone()
+                f.line = src.1
+                f.col = src.2
+                f.ours = false
+            }
+        }
+    }
+    f
+}
+
+/// Adjusts how a unit handles failures when `message` is about its generated `catch`. Answers
+/// whether it was.
+pub fn fix_catch(site: abx_compiler.Site, message: str, mut catching: Vec<(str, abx_compiler.Catch)>) -> bool {
+    let .Some(at) = place_of(message) else { return false }
+    for u in site.units {
+        if !at.0.ends_with("/${u.name}.blood") || at.1 == 0 { continue }
+        let lines = u.blood.lines()
+        if at.1 > lines.len() || u.map[at.1 - 1].line != 0 { continue }
+        let here = lines[at.1 - 1].trim().clone()
+        let now = abx_compiler.Catch {}
+        for c in catching { if c.0 == u.name { now = c.1.clone() } }
+        let next = now.clone()
+        let unreachable = message.contains("unreachable_catch_arm")
+        if unreachable && here == "try {" {
+            next = abx_compiler.Catch { rest: .Absent }
+        } else if here.starts_with("abx_error =>") || (here.starts_with("_ =>") && unreachable) {
+            if unreachable { next.rest = .Absent }
+            else if now.known.len() == 0 && message.contains("covers several error types") { next = abx_compiler.Catch.all() }
+            else { next.rest = .Silent }
+        } else if unreachable {
+            for k in now.known {
+                if here.starts_with(abx_compiler.KNOWN_FAILURES[k].0) { next.known.retain { x => x != k } }
+            }
+        }
+        if next == now { continue }
+        let kept: Vec<(str, abx_compiler.Catch)> = []
+        for c in catching { if c.0 != u.name { kept.push(c.clone()) } }
+        kept.push((u.name.clone(), next))
+        catching = move kept
+        return true
+    }
+    false
+}
+
+/// One line of the notes abx keeps between runs.
+pub fn catch_note(c: abx_compiler.Catch) -> str {
+    let out = match c.rest { .Show => "show", .Silent => "silent", .Absent => "absent" }
+    for k in c.known { out.push(" $k") }
+    out
+}
+
+pub fn read_catch_note(s: str) -> abx_compiler.Catch {
+    let parts = s.split(" ")
+    let c = abx_compiler.Catch { rest: match parts[0] { "silent" => .Silent, "absent" => .Absent, _ => .Show } }
+    for i in 1..parts.len() {
+        let k = std.num.parse_u64(parts[i]) ?? continue
+        if k < abx_compiler.KNOWN_FAILURES.len() { c.known.push(k) }
+    }
+    c
+}
+
+/// `site/orders.abx:3:5: message`, the line itself, and a mark under the column.
+pub fn show(root: str, sources: Vec<abx_compiler.Source>, f: Finding, advice: bool) -> str {
+    let word = if advice { "advice" } else { "error" }
+    let code = if f.code.len() > 0 { "[${f.code}]" } else { "" }
+    if f.ours {
+        let where = if f.file.len() > 0 { "$WORK/${f.file}:${f.line}:${f.col}: " } else { "" }
+        return "$where$word$code: ${f.message}\n  This is in code Antibiotic generated, so it may be a bug in Antibiotic.\n"
+    }
+    let out = "$root/${f.file}:${f.line}:${f.col}: $word$code: ${f.message}\n"
+    if abx_compiler.find_source(sources, f.file) is .Some(i) {
+        let lines = sources[i].text.split("\n")
+        if f.line >= 1 && f.line <= lines.len() {
+            let line = lines[f.line - 1].replace("\r", "").replace("\t", " ")
+            let mark = "${f.line} | "
+            out.push("  $mark$line\n  ")
+            let pad = mark.len() + (if f.col > line.len() + 1 { 0 } else { f.col - 1 })
+            for _ in 0..pad { out.push(" ") }
+            out.push("^\n")
+        }
+    }
+    out
+}
+
+test "compiler messages lose their generated names" {
+    let m = "[check] rejected unknown_field: no `totl` field on site.p_x.Order: did you mean `total`? (it has 2) (site.p_x.render) at app/pages/p_x.blood:23:19 (expr 63)\n  --> app/pages/p_x.blood:23:19\n   |\n23 |  o.totl"
+    assert text_of(m) == ("unknown_field", "no `totl` field on site.p_x.Order: did you mean `total`? (it has 2)")
+    assert place_of(m) == .Some(("app/pages/p_x.blood", 23, 19))
+}
+
+test "failure notes survive a round trip" {
+    let c = abx_compiler.Catch { known: [0, 3], rest: .Silent }
+    assert read_catch_note(catch_note(c)) == c
+}

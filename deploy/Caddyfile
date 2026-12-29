@@ -1,0 +1,7 @@
+example.com {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8080 {
+		# Replaces anything the visitor sent, so the address can be trusted.
+		header_up X-Forwarded-For {remote_host}
+	}
+}

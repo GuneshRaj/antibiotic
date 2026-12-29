@@ -1,0 +1,157 @@
+namespace abx.tests
+
+/// A small site written by hand in the shape the transpiler generates.
+layer Site.Demo: abx.Site {
+    fn render(route: u32, Request: abx.Request, mut Response: abx.Response, mut Session: abx.Session) {
+        let out = abx.Out.html()
+        match route {
+            0 => {
+                out.lit("<p title=\"")
+                out.val(Request.query("q") ?? "none")
+                out.lit("\">")
+                out.val(Request.param("id") ?? "-")
+                out.lit(Session.get("name") ?? "")
+                out.lit("</p>")
+            }
+            1 => { Session.set("name", Request.form("name") ?? ""); Response.redirect(Request.form("to") ?? "/") }
+            2 => { Response.page_failed("x.abx", "secret detail") }
+            3 => { out.lit("<div") }
+            _ => {}
+        }
+        if Response.wants_page() { Response.finish_page(move out, abx.App {}, "x.abx") }
+    }
+}
+
+fn demo() -> abx.Settings {
+    abx.Settings {
+        secret: "0123456789abcdef0123456789abcdef",
+        routes: [
+            abx.Route { id: 0, pattern: "/", methods: "GET", csrf: true, source: "index.abx" },
+            abx.Route { id: 0, pattern: "/user/{id}", methods: "GET", csrf: true, source: "u.abx" },
+            abx.Route { id: 1, pattern: "/login", methods: "POST", csrf: true, source: "l.abx" },
+            abx.Route { id: 2, pattern: "/bad", methods: "GET", csrf: true, source: "x.abx" },
+            abx.Route { id: 3, pattern: "/cut", methods: "GET", csrf: true, source: "x.abx" },
+            abx.Route { id: 0, pattern: "/user/me", methods: "GET", csrf: true, source: "m.abx" },
+        ],
+    }
+}
+
+fn ask(verb: str, path: str, headers: Vec<(str, str)>, body: str) -> abx.Response needs { std.sys.Clock, std.sys.Fs } {
+    provide { Site.Demo } {
+        let cut = path.find("?") ?? path.len()
+        let q = if cut < path.len() { path[cut + 1..path.len()].clone() } else { "" }
+        abx.handle(abx.Request { verb: verb.clone(), url_path: path[0..cut].clone(), query_text: q, headers: headers.clone(), content: std.bytes.of_str(body) }, demo())
+    }
+}
+
+fn text(r: abx.Response) -> str { std.bytes.to_str(r.content.view_of()) ?? "" }
+
+fn head(r: abx.Response, name: str) -> str {
+    for h in r.headers { if h.0 == name { return h.1.clone() } }
+    ""
+}
+
+test "routing, parameters and escaping" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        assert text(ask("GET", "/?q=%22%3Cb%3E", [], "")) == "<p title=\"&quot;&lt;b&gt;\">-</p>"
+        assert text(ask("GET", "/user/%2042", [], "")).contains("%2042")
+        assert text(ask("GET", "/user/7/", [], "")).contains(">7<")
+        assert text(ask("GET", "/user/me", [], "")).contains(">-<")
+        assert ask("GET", "/nope", [], "").code == 404
+        let wrong = ask("DELETE", "/", [], "")
+        assert wrong.code == 405 && head(wrong, "allow") == "GET, HEAD"
+        assert ask("HEAD", "/", [], "").code == 200
+    }
+}
+
+test "a session survives a round trip and rejects tampering" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let set = ask("POST", "/login", [("content-type", "application/x-www-form-urlencoded")], "name=Ana&to=%2Fuser%2F1")
+        assert set.code == 303 && head(set, "location") == "/user/1"
+        assert set.cookies.len() == 1 && set.cookies[0].contains("HttpOnly") && set.cookies[0].contains("Secure")
+        let cookie = set.cookies[0].split(";")[0].clone()
+        assert text(ask("GET", "/", [("cookie", cookie.clone())], "")).contains("Ana")
+        let bad = cookie.replace("=7", "=6")
+        assert bad != cookie
+        assert !text(ask("GET", "/", [("cookie", bad)], "")).contains("Ana")
+    }
+}
+
+test "redirects stay on the site" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        for to in ["%2F%2Fevil.test", "https%3A%2F%2Fevil.test", "%2F%5Cevil.test", "javascript%3Ax", "%2Fa%0D%0AX%3A1"] {
+            let r = ask("POST", "/login", [("content-type", "application/x-www-form-urlencoded")], "name=a&to=$to")
+            assert head(r, "location") == "/"
+        }
+    }
+}
+
+test "a post that carries a session must come from this site" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let c = ("cookie", "abx_session=x")
+        let h = ("host", "shop.test")
+        assert ask("POST", "/login", [c.clone(), h.clone()], "").code == 403
+        assert ask("POST", "/login", [c.clone(), h.clone(), ("origin", "https://evil.test")], "").code == 403
+        assert ask("POST", "/login", [c.clone(), h.clone(), ("origin", "https://shop.test")], "").code == 303
+        assert ask("POST", "/login", [c.clone(), h.clone(), ("sec-fetch-site", "cross-site")], "").code == 403
+        assert ask("POST", "/login", [c.clone(), h.clone(), ("sec-fetch-site", "same-origin")], "").code == 303
+    }
+}
+
+test "failures hide their details and cut-off pages are not blank" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs } {
+        let r = ask("GET", "/bad", [], "")
+        assert r.code == 500 && !text(r).contains("secret") && r.fault.contains("secret detail")
+        assert ask("GET", "/cut", [], "").code == 500
+    }
+}
+
+test "headers cannot be injected" {
+    let r = abx.Response {}
+    r.header("x-a", "1\r\nset-cookie: b=1")
+    r.header("bad name", "1")
+    r.header("set-cookie", "a=1")
+    assert r.headers.len() == 0
+    assert !r.cookie("a", "x;y", abx.CookieOptions {})
+    assert r.cookies.len() == 0
+}
+
+test "paths with hidden slashes or dots are refused" {
+    for p in ["/a/%2e%2e/b", "/a%2fb", "/%00", "/%zz", "/../x"] { assert abx.decode_path(p) is .None }
+    assert abx.decode_path("/caf%C3%A9/a%20b") == .Some("/café/a b")
+}
+
+test "only listed files are served, with an ETag" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, Site.Demo } {
+        std.sys.Fs.make_dir_all("public/css")?
+        std.sys.write_text("public/css/a.css", "b{}")?
+        std.sys.write_text("public/.env", "KEY=1")?
+        let set = demo()
+        set.files = abx.list_files("public")
+        let got = abx.handle(abx.Request { url_path: "/css/a.css" }, set)
+        assert got.code == 200 && got.content_type == "text/css; charset=utf-8" && text(got) == "b{}"
+        let again = abx.handle(abx.Request { url_path: "/css/a.css", headers: [("if-none-match", head(got, "etag"))] }, set)
+        assert again.code == 304
+        assert abx.handle(abx.Request { url_path: "/.env" }, set).code == 404
+    }
+}
+
+test "Lambda events become requests" {
+    let ev = r#"{"version":"2.0","rawPath":"/a%20b","rawQueryString":"q=1&q=2","cookies":["a=1","b=2"],"headers":{"X-Thing":"v","x-forwarded-proto":"https"},"requestContext":{"http":{"method":"POST","sourceIp":"1.2.3.4"}},"body":"AP8=","isBase64Encoded":true}"#
+    let .Ok(r) = abx.lambda.read_event(ev, "id1") else { assert false; return }
+    assert r.path() == "/a b" && r.method() == "POST" && r.client_ip() == "1.2.3.4"
+    assert r.query_all("q") == ["1", "2"]
+    assert r.cookie("b") == .Some("2") && r.header("x-thing") == .Some("v")
+    assert r.bytes() == [0, 255]
+    assert abx.lambda.read_event("{\"version\":\"1.0\"}", "x").is_err()
+    assert abx.lambda.read_event("nope", "x").is_err()
+}
+
+test "Lambda replies keep text as text and bytes as base64" {
+    let r = abx.Response {}
+    r.text("hi \"there\"")
+    assert abx.lambda.write_reply(r, "7", false).contains("\"body\":\"hi \\\"there\\\"\"")
+    r.bytes("image/png", [0, 255])
+    let out = abx.lambda.write_reply(r, "7", false)
+    assert out.contains("\"AP8=\"") && out.contains("\"isBase64Encoded\":true")
+}

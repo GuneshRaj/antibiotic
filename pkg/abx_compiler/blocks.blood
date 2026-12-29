@@ -1,0 +1,112 @@
+/// Follows `{` and `}` across tags, so HTML in the wrong place gets a useful message instead of a
+/// syntax error in generated code.
+namespace abx_compiler
+
+@derive(Eq, Show)
+pub struct Block { pub is_match: bool, pub file: str, pub line: u64, pub col: u64 }
+
+@derive(Eq, Show)
+pub struct Blocks {
+    pub open: Vec<Block> = []
+    parens: u64 = 0
+    /// Paren depth at a `match` whose `{` has not come yet.
+    pending: Option<u64> = .None
+}
+
+pub fn Blocks.in_match(b: Blocks) -> bool { b.open.len() > 0 && b.open[b.open.len() - 1].is_match }
+
+/// Reads one piece of code. Returns the offset of a `}` that closes nothing.
+pub fn Blocks.read(mut b: Blocks, p: Piece) -> Option<u64> {
+    let s = p.text.clone()
+    let i: u64 = 0
+    while i < s.len() {
+        if at_text(s, i, "//") {
+            while i < s.len() && s.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        let next = skip_piece(s, i) ?? return .None
+        match s.byte(i) {
+            '(' | '[' => { b.parens += 1 }
+            ')' | ']' => { if b.parens > 0 { b.parens -= 1 } }
+            '{' => {
+                let is_match = b.pending is .Some(d) && d == b.parens
+                if is_match { b.pending = .None }
+                let at = piece_position(p, i)
+                b.open.push(Block { is_match, file: p.file.clone(), line: at.0, col: at.1 })
+            }
+            '}' => {
+                if b.open.len() == 0 { return .Some(i) }
+                b.open.truncate(b.open.len() - 1)
+            }
+            _ => { if s[i..next] == "match" && (i == 0 || s.byte(i - 1) != '.') { b.pending = .Some(b.parens) } }
+        }
+        i = next
+    }
+    .None
+}
+
+/// Where offset `at` of a piece is in its file.
+pub fn piece_position(p: Piece, at: u64) -> (u64, u64) {
+    let rel = position(p.text, at)
+    if rel.0 == 1 { (p.line, p.col + rel.1 - 1) } else { (p.line + rel.0 - 1, rel.1) }
+}
+
+/// Whether `word` appears in code outside strings and comments.
+pub fn uses_word(s: str, word: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if at_text(s, i, "//") {
+            while i < s.len() && s.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        let next = skip_piece(s, i) ?? return false
+        if s[i..next] == word { return true }
+        i = next
+    }
+    false
+}
+
+/// Code that works but is risky in a web page: `ABX201` indexing that can stop the server, and
+/// `ABX202` SQL built from a string.
+pub fn risks(p: Piece, mut out: Vec<Problem>) {
+    let s = p.text.clone()
+    let i: u64 = 0
+    while i < s.len() {
+        if at_text(s, i, "//") {
+            while i < s.len() && s.byte(i) != '\n' { i += 1 }
+            continue
+        }
+        let next = skip_piece(s, i) ?? return
+        if s.byte(i) == '[' && i > 0 && (is_word(s.byte(i - 1)) || s.byte(i - 1) == ')' || s.byte(i - 1) == ']') {
+            let at = piece_position(p, i)
+            out.push(Problem { file: p.file.clone(), line: at.0, col: at.1, code: "ABX201", message: "an index out of range stops the whole server: prefer `.get_view(i)`, which gives an Option" })
+        }
+        if s[i..next] == "sql" && next < s.len() && s.byte(next) == '.' {
+            let call = next + 1
+            while call < s.len() && is_word(s.byte(call)) { call += 1 }
+            if call + 1 < s.len() && s.byte(call) == '(' && s.byte(call + 1) == '"' {
+                let end = skip_piece(s, call + 1) ?? return
+                if has_hole(s[call + 1..end]) {
+                    let at = piece_position(p, i)
+                    out.push(Problem { file: p.file.clone(), line: at.0, col: at.1, code: "ABX202", message: "this pastes a value into SQL text: write sql\"... $$value\" so it is sent as a parameter" })
+                }
+            }
+        }
+        i = next
+    }
+}
+
+/// Whether a string literal interpolates: `$name` or `${...}`, but not `$$` or `$1`.
+fn has_hole(lit: str) -> bool {
+    let i: u64 = 0
+    while i + 1 < lit.len() {
+        if lit.byte(i) == '\\' { i += 2; continue }
+        if lit.byte(i) == '$' {
+            let n = lit.byte(i + 1)
+            if n == '$' { i += 2; continue }
+            if n == '{' || (is_word(n) && !(n >= '0' && n <= '9')) { return true }
+        }
+        i += 1
+    }
+    false
+}

@@ -1,0 +1,38 @@
+namespace spike.pooled
+
+layer Exchange.Pages: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/orders", 0, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Post, "/orders", 1, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Get, "/slow", 3, http.BodyPlan.Worker {})?
+    }
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(http.Response.status(meta.match_status))
+    }
+}
+
+layer WorkerHandler.Pages: http.WorkerHandler needs { spike.Site } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(spike.Site.serve(mut req))
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    provide { std.sys.Host, std.tasks.PoolTasks, spike.Site.Pages, http.SseHub.None, WorkerHandler.Pages } {
+        let pool = http.WorkerPool.new(http.WorkerConfig { workers: 4 })?
+        defer pool.release()
+        let pair = http.BoundServer.bind(http.ServerConfig { port: 8080 })?
+        let (srv, handle) = move pair
+        defer handle.release()
+        let failed = false
+        scope {
+            let t = fork { pool.run() }
+            provide { http.WorkerLane.FromPool(pool), Exchange.Pages, http.Ticker.None, http.PipeLane.None } {
+                try { srv.run()? } catch { _ => { failed = true } }
+            }
+            pool.close()
+            t.join_ok()
+        }
+        if failed { std.sys.Stdio.eprintln("server stopped with an error") }
+    }
+}

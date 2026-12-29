@@ -1,0 +1,40 @@
+namespace abx_compiler
+
+fn end_of(s: str) -> u64 { find_tag_end(s, 0) ?? 9999 }
+
+test "a closing mark inside a string does not end the tag" {
+    assert end_of(r#"let a = "x %> y" %>"#) == 17
+    assert end_of(r##"let a = r#"x " %> y"# %>"##) == 22
+    assert end_of("let a = \"\"\"q \" %> \"\"\" %>") == 22
+    assert end_of(r#"let a = "v ${f("%>")} w" %>"#) == 25
+    assert end_of(r#"let a = "q \" %>" %>"#) == 18
+    assert end_of("let a = \"$${ %>\" %>") == 9999
+    assert end_of("let a = \"$$$${ %>\" %>") == 17
+    assert end_of("let c = '\"' %>") == 12
+    assert end_of("let c = '\\'' %>") == 13
+}
+
+test "a comment ends at the closing mark" {
+    assert end_of("x // note %> y") == 10
+    assert end_of("x // \"quote\n %>") == 13
+}
+
+test "a tag that never closes has no end" {
+    assert find_tag_end("let a = 1", 0) is .None
+    assert find_tag_end("let a = \"open %>", 0) is .None
+}
+
+test "literals survive escaping" {
+    assert escape_literal("a\"b\\c$$d\n") == "a\\\"b\\\\c$$$$d\\n"
+    assert escape_literal("\u{1}") == "\\u{01}"
+}
+
+test "scanning never crashes" (seed: u64, mut random: std.Tape) {
+    let alphabet = "\"'\\$${}%>r#/\nab<="
+    let s = ""
+    for _ in 0..random.pick(60) {
+        let k = random.pick(alphabet.len())
+        s.push(alphabet[k..k + 1])
+    }
+    if find_tag_end(s, 0) is .Some(e) { assert at_text(s, e, "%>") }
+}

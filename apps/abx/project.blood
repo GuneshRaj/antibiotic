@@ -1,0 +1,250 @@
+/// Reads a project from disk and writes the generated Blood workspace for it.
+namespace abx_cli
+
+pub const VERSION: str = "0.1.0"
+pub const BLOOD_VERSION: str = "0.0.26"
+pub const WORK: str = ".abx-build"
+
+pub struct Project {
+    pub name: str = "site"
+    pub root: str = "site"
+    pub public: str = "public"
+    pub port: u16 = 8080
+    pub listen_public: bool = false
+    pub workers: u64 = 4
+    pub max_in_flight: u64 = 256
+    pub trust_proxy: bool = true
+    pub max_body: u64 = 1_048_576
+    pub db: abx_compiler.Database = .Absent
+    pub db_env: str = "DATABASE_URL"
+    pub db_path: str = "data.db"
+    pub sessions: bool = false
+    pub session_days: u64 = 7
+    pub env: Vec<str> = []
+    pub arch: str = "arm64"
+}
+
+/// A message for the person running abx.
+pub struct Stop { pub message: str }
+
+fn stop(message: str) -> Stop { Stop { message: message.clone() } }
+
+/// Takes settings out of a table one at a time, so anything left over is a mistake.
+struct Reader { section: str, entries: Vec<(str, toml.Value)>, used: Vec<str> = [] }
+
+fn Reader.of(doc: toml.Value, section: str) -> Reader {
+    let entries: Vec<(str, toml.Value)> = []
+    if doc.get(section) is .Some(t) {
+        match t {
+            .Table(list) => { for e in list { entries.push((e.key.clone(), e.value.clone())) } }
+            _ => {}
+        }
+    }
+    Reader { section: section.clone(), entries }
+}
+
+fn Reader.find(mut r: Reader, key: str) -> Option<toml.Value> {
+    r.used.push(key.clone())
+    for e in r.entries { if e.0 == key { return .Some(e.1.clone()) } }
+    .None
+}
+
+fn Reader.wrong(r: Reader, key: str, want: str) -> Stop { stop("abx.toml: [${r.section}] $key must be $want") }
+
+fn Reader.text(mut r: Reader, key: str, mut into: str) fails { Stop } {
+    match r.find(key) { .None => {}, .Some(.Str(v)) => { into = v.clone() }, _ => { fail r.wrong(key, "text in quotes") } }
+}
+fn Reader.flag(mut r: Reader, key: str, mut into: bool) fails { Stop } {
+    match r.find(key) { .None => {}, .Some(.Bool(v)) => { into = v }, _ => { fail r.wrong(key, "true or false") } }
+}
+fn Reader.count(mut r: Reader, key: str, low: i64, high: i64, mut into: u64) fails { Stop } {
+    match r.find(key) {
+        .None => {}
+        .Some(.Int(v)) => { if v < low || v > high { fail r.wrong(key, "from $low to $high") }; into = v.to_u64() }
+        _ => { fail r.wrong(key, "a whole number") }
+    }
+}
+fn Reader.done(r: Reader) fails { Stop } {
+    for e in r.entries {
+        if !r.used.contains(e.0) { fail stop("abx.toml: there is no setting `${e.0}` in [${r.section}]; it can be ${std.text.join(r.used, ", ")}") }
+    }
+}
+
+fn plain_folder(name: str) -> bool { name.len() > 0 && !name.starts_with("/") && !name.contains("..") && name != "." && name != WORK && name != "dist" }
+
+pub fn read_project() -> Project needs { std.sys.Fs } fails { Stop } {
+    let text = std.sys.Fs.read_text("abx.toml") catch {
+        _ => fail stop("there is no readable abx.toml here. Run this in a project folder, or make one with: abx new my-site")
+    }
+    let doc = toml.parse(text) catch { toml.Error { line, col, msg, .. } => fail stop("abx.toml:$line:$col: $msg") }
+    match doc {
+        .Table(list) => {
+            for e in list {
+                let sections: Vec<str> = ["site", "server", "db", "session", "app", "lambda"]
+                if !sections.contains(e.key) {
+                    fail stop("abx.toml: there is no [${e.key}] section; use site, server, db, session, app or lambda")
+                }
+            }
+        }
+        _ => {}
+    }
+    let p = Project {}
+
+    let r = Reader.of(doc, "site")
+    r.text("name", mut p.name)?
+    r.text("root", mut p.root)?
+    r.text("public", mut p.public)?
+    r.done()?
+    if !plain_folder(p.root) || !plain_folder(p.public) { fail stop("abx.toml: root and public must be folders inside the project") }
+    if p.name.len() == 0 || p.name.contains("/") || p.name.starts_with(".") || p.name.starts_with("-") { fail stop("abx.toml: [site] name must be a plain file name") }
+
+    r = Reader.of(doc, "server")
+    let port: u64 = p.port.to_u64()
+    r.count("port", 1, 65_535, mut port)?
+    p.port = port.to_u16()
+    r.flag("public", mut p.listen_public)?
+    r.count("workers", 1, 64, mut p.workers)?
+    r.count("max_in_flight", 1, 100_000, mut p.max_in_flight)?
+    r.flag("trust_proxy", mut p.trust_proxy)?
+    let kb: u64 = p.max_body / 1024
+    r.count("max_body_kb", 1, 102_400, mut kb)?
+    p.max_body = kb * 1024
+    r.done()?
+
+    r = Reader.of(doc, "db")
+    let kind = "none"
+    r.text("kind", mut kind)?
+    r.text("url_env", mut p.db_env)?
+    r.text("path", mut p.db_path)?
+    r.done()?
+    p.db = match kind {
+        "none" => .Absent
+        "sqlite" => .Sqlite
+        "postgres" => .Postgres
+        _ => { fail stop("abx.toml: [db] kind must be none, sqlite or postgres") }
+    }
+
+    r = Reader.of(doc, "session")
+    r.flag("enabled", mut p.sessions)?
+    r.count("days", 1, 365, mut p.session_days)?
+    r.done()?
+
+    r = Reader.of(doc, "app")
+    match r.find("env") {
+        .None => {}
+        .Some(.Array(items)) => {
+            for i in items { match i { .Str(v) => { p.env.push(v.clone()) }, _ => { fail r.wrong("env", "a list of names in quotes") } } }
+        }
+        _ => { fail r.wrong("env", "a list of names in quotes") }
+    }
+    r.done()?
+
+    r = Reader.of(doc, "lambda")
+    r.text("arch", mut p.arch)?
+    r.done()?
+    if p.arch != "arm64" && p.arch != "x64" { fail stop("abx.toml: [lambda] arch must be arm64 or x64") }
+    p
+}
+
+/// Every .abx file under the site folder, sorted so builds are repeatable.
+pub fn read_sources(root: str) -> Vec<abx_compiler.Source> needs { std.sys.Fs } fails { Stop } {
+    let out: Vec<abx_compiler.Source> = []
+    read_into(root, "", mut out)?
+    out.sort_by { a, b => a.path.cmp(b.path) }
+    out
+}
+
+fn read_into(root: str, under: str, mut out: Vec<abx_compiler.Source>) needs { std.sys.Fs } fails { Stop } {
+    let here = if under.len() == 0 { root.clone() } else { "$root/$under" }
+    let entries = std.sys.Fs.list(here) catch { _ => fail stop("cannot read the folder `$here`") }
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let path = if under.len() == 0 { e.name.clone() } else { "$under/${e.name}" }
+        match e.kind {
+            .Dir => { read_into(root, path, mut out)? }
+            .File => {
+                if !path.ends_with(".abx") { continue }
+                let text = std.sys.Fs.read_text("$root/$path") catch { _ => fail stop("cannot read `$root/$path`: it must be UTF-8 text") }
+                out.push(abx_compiler.Source { path, text })
+            }
+            _ => {}
+        }
+    }
+}
+
+const HTTP_CAPS: str = "[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]"
+
+fn package_text(p: Project) -> str {
+    let deps = "        Dep { name: \"abx\", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }\n        Dep { name: \"html\", source: .Blood }\n        Dep { name: \"http\", source: .Blood, caps: $HTTP_CAPS }\n"
+    if !(p.db is .Absent) { deps.push("        Dep { name: \"sql\", source: .Blood, caps: [.Clock] }\n") }
+    if p.db is .Sqlite { deps.push("        Dep { name: \"sql.sqlite\", source: .Blood, caps: [.Clock, .Fs, .Stdio] }\n") }
+    if p.db is .Postgres { deps.push("        Dep { name: \"sql.pg\", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }\n") }
+    "// Generated by Antibiotic.\nPackage {\n    name: \"app\"\n    entry: \"app.server.main\"\n    deps: [\n$deps    ]\n}\n"
+}
+
+fn workspace_text(p: Project) -> str {
+    let grants = "        Grant { via: [\"http\", \"schedule\"], caps: [.Clock] }\n        Grant { via: [\"http\", \"tls\"], caps: [.Fs] }\n        Grant { via: [\"http\", \"tls.io\"], caps: [.Fs, .Net] }\n"
+    if p.db is .Sqlite { grants.push("        Grant { via: [\"sql.sqlite\", \"bsqlite\"], caps: [.Clock, .Fs, .Stdio] }\n") }
+    if p.db is .Postgres { grants.push("        Grant { via: [\"sql.pg\", \"pg\"], caps: [.Clock, .Fs, .Net, .Random] }\n") }
+    "// Generated by Antibiotic.\nWorkspace {\n    members: [\"app\", \"abx\"]\n    toolchain: \"$BLOOD_VERSION\"\n    grants: [\n$grants    ]\n}\n"
+}
+
+/// The two programs. They differ only in the host they start.
+fn main_text(p: Project) -> str {
+    let names: Vec<str> = []
+    for e in p.env { names.push("\"${abx_compiler.escape_literal(e)}\"") }
+    let out = "// Generated by Antibiotic.\nnamespace app\n\nfn config() -> abx.Config {\n    abx.Config { env: [${std.text.join(names, ", ")}], sessions: ${p.sessions}, session_days: ${p.session_days}, trust_proxy: ${p.trust_proxy}, max_body: ${p.max_body}, routes: site.routes() }\n}\n"
+    for lambda in [false, true] {
+        let space = if lambda { "app.lambda" } else { "app.server" }
+        out.push("\nnamespace $space\n\npub fn main() -> u8 {\n")
+        out.push("    provide { std.sys.Host, std.tasks.PoolTasks${if lambda { ", http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true })" } else { "" }} } {\n")
+        out.push("        let set = match abx.boot(app.config()) {\n            .Ok(s) => s\n            .Err(why) => { std.sys.Stdio.eprintln(\"abx: $$why\"); return 2 }\n        }\n")
+        let extra = ""
+        match p.db {
+            .Absent => {}
+            .Sqlite => {
+                out.push("        let db_path = std.sys.Env.var(\"${abx_compiler.escape_literal(p.db_env)}\") ?? \"${abx_compiler.escape_literal(p.db_path)}\"\n")
+                extra = ", db_path"
+            }
+            .Postgres => {
+                let env = abx_compiler.escape_literal(p.db_env)
+                out.push("        let db_url = std.sys.Env.var(\"$env\") ?? \"\"\n        if db_url.len() == 0 { std.sys.Stdio.eprintln(\"abx: set $env to a postgres:// address\"); return 2 }\n")
+                out.push("        let db_pool = sql.pg.Pool.open_url(db_url) catch { _ => { std.sys.Stdio.eprintln(\"abx: $env is not a usable postgres:// address\"); return 2 } }\n        defer db_pool.close()\n")
+                extra = ", db_pool"
+            }
+        }
+        if lambda {
+            out.push("        set.max_reply = abx.lambda.MAX_REPLY\n")
+            out.push("        let runtime_api = std.sys.Env.var(\"AWS_LAMBDA_RUNTIME_API\") ?? \"\"\n")
+            out.push("        if runtime_api.len() == 0 { std.sys.Stdio.eprintln(\"abx: this program runs inside AWS Lambda\"); return 2 }\n")
+        } else {
+            out.push("        let options = abx.server.Options { port: abx.port_or(${p.port}), public: ${p.listen_public}, workers: ${p.workers}, max_in_flight: ${p.max_in_flight} }\n")
+        }
+        out.push("        provide { site.Site.Pages(set.app$extra) } {\n            ${if lambda { "abx.lambda.run(set, runtime_api)" } else { "abx.server.run(set, options)" }}\n        }\n    }\n}\n")
+    }
+    out
+}
+
+/// Writes `text` only when it changed, so Blood's cache stays warm.
+pub fn put(path: str, text: str) needs { std.sys.Fs } fails { Stop } {
+    if (std.sys.Fs.read_text(path) ?? "\0") == text { return }
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".") ?? ()
+    std.sys.write_text(path, text) catch { _ => fail stop("cannot write `$path`") }
+}
+
+/// Writes the generated workspace, and removes pages that no longer exist.
+pub fn write_workspace(p: Project, site: abx_compiler.Site) needs { std.sys.Fs } fails { Stop } {
+    put("$WORK/workspace.blood", workspace_text(p))?
+    put("$WORK/app/package.blood", package_text(p))?
+    put("$WORK/app/main.blood", main_text(p))?
+    put("$WORK/app/site.blood", abx_compiler.emit_site(site, p.db))?
+    let keep: Vec<str> = []
+    for u in site.units {
+        put("$WORK/app/pages/${u.name}.blood", u.blood)?
+        keep.push("${u.name}.blood")
+    }
+    for e in std.sys.Fs.list("$WORK/app/pages") ?? [] {
+        if !keep.contains(e.name) { std.sys.Fs.remove("$WORK/app/pages/${e.name}") ?? () }
+    }
+    for f in runtime_files() { put("$WORK/abx/${f.0}", f.1)? }
+}

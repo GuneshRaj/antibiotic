@@ -1,0 +1,48 @@
+/// Reads the environment once, before the first request.
+namespace abx
+
+/// What abx.toml said, written into the generated program.
+pub struct Config {
+    pub env: Vec<str> = []
+    pub sessions: bool = false
+    pub session_days: u64 = 7
+    pub trust_proxy: bool = true
+    pub max_body: u64 = 1_048_576
+    pub routes: Vec<Route> = []
+}
+
+/// Settings for a run, or why the program cannot start.
+pub fn boot(c: Config) -> Result<Settings, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let dev = std.sys.Env.var("ABX_DEV") == .Some("1")
+    let secret = ""
+    if c.sessions {
+        secret = std.sys.Env.var("ABX_SECRET") ?? ""
+        if secret.len() == 0 && dev { secret = "development only: not a secret at all" }
+        if secret.len() < 32 {
+            return .Err("sessions are on, so ABX_SECRET must be set to at least 32 random characters, for example from: openssl rand -hex 32")
+        }
+    }
+    let values: Vec<(str, str)> = []
+    for name in c.env {
+        if std.sys.Env.var(name) is .Some(v) { values.push((name.clone(), v)) }
+    }
+    // public/ sits beside the program, wherever it is started from.
+    let here = std.path.parent(std.sys.Process.self_path() ?? ".") ?? "."
+    let public = std.sys.Env.var("ABX_PUBLIC") ?? "$here/public"
+    .Ok(Settings {
+        app: App { dev, values }, routes: copy_routes(c.routes), files: list_files(public), secret,
+        session_days: c.session_days, trust_proxy: c.trust_proxy, max_body: c.max_body,
+    })
+}
+
+fn copy_routes(all: Vec<Route>) -> Vec<Route> {
+    let out: Vec<Route> = []
+    for r in all { out.push(r.clone_route()) }
+    out
+}
+
+/// The port from PORT, or the one in abx.toml.
+pub fn port_or(fallback: u16) -> u16 needs { std.sys.Env } {
+    let n = std.num.parse_u64(std.sys.Env.var("PORT") ?? "") ?? return fallback
+    if n > 0 && n < 65_536 { n.to_u16() } else { fallback }
+}

@@ -1,0 +1,30 @@
+namespace mini
+
+pub struct Req { pub q: Vec<(str, str)> }
+pub fn Req.query(r: Req, k: str) -> Option<str> { http.Form.get_cloned(r.q, k) }
+pub struct PageInfo { pub title: str }
+
+pub layer App.Site: http.App needs { sql.Db } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/orders", 0)?
+        b.add(.Get, "/slow", 1)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(a) { return a }
+        if req.route_id == 1 {
+            let n = sql"WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 3000000) SELECT count(*) FROM c".scalar<i64>() ?? 0
+            return http.Response.text(200, "$n")
+        }
+        let r = Req { q: http.Form.parse(std.bytes.to_str(req.query()) ?? "") }
+        let out = html.begin(8, 1024)
+        try { page_orders(mut out, r, PageInfo { title: "Orders" })? } catch { e => { return http.Response.text(500, "db: $e") } }
+        http.Response.html(200, out.finish())
+    }
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error } {
+    provide { std.sys.Host, sql.sqlite.Memory, App.Site } {
+        sql.exec_script("CREATE TABLE orders(id INTEGER PRIMARY KEY, customer TEXT, total INTEGER); INSERT INTO orders(customer,total) VALUES ('Acme <Sdn> Bhd',180),('Beacon',45)")?
+        http.serve(8080)?
+    }
+}

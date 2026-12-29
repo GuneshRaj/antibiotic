@@ -1,0 +1,45 @@
+namespace mini.probe
+
+pub struct Resp { pub status: u16 = 200, pub location: str = "" }
+pub fn Resp.redirect(mut r: Resp, to: str) { r.status = 302; r.location = to.clone() }
+
+enum Kind { A, B }
+
+// body wrapped in try with a catch-all: no fails row needed on the page
+pub fn page_a(mut out: html.Interpolator, mut Response: Resp, q: str) needs { sql.Db, std.sys.Clock } {
+    try {
+        let n = std.num.parse_i64(q)?
+        let c = sql"SELECT count(*) FROM orders WHERE total > $n".scalar<i64>()?
+        if n == 7 { Response.redirect("/login"); return }
+        let k = if c > 0 { Kind.A } else { Kind.B }
+        match k {
+            .A => {
+                out.lit("<b>")
+                out.val(c)
+                out.lit("</b>")
+            }
+            .B => { out.lit("none") }
+        }
+    } catch {
+        _ => { Response.status = 500 }
+    }
+}
+
+pub service Pages { fn a(q: str) -> (u16, str); }
+pub layer Pages.Live: Pages needs { sql.Db, std.sys.Clock } {
+    fn a(q: str) -> (u16, str) {
+        let out = html.begin(4, 64)
+        let r = Resp {}
+        page_a(mut out, mut r, q)
+        (r.status, out.finish().into_str())
+    }
+}
+
+test "page errors, redirects and values" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory, Pages.Live } {
+        sql.exec_script("CREATE TABLE orders(id INTEGER PRIMARY KEY, total INTEGER); INSERT INTO orders(total) VALUES (5),(50)")?
+        assert Pages.a("10") == (200, "<b>1</b>")
+        assert Pages.a("abc").0 == 500
+        assert Pages.a("7").0 == 302
+    }
+}

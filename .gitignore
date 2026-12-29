@@ -1,0 +1,14 @@
+.abx-build/
+dist/
+bin/
+.blood/
+*.db*
+.DS_Store
+.env*
+__pycache__/
+apps/abx/runtime_files.blood
+reference/**/gen/
+reference/hosts/web
+reference/hosts/pooled
+reference/hosts/prefork
+reference/hosts/bootstrap

@@ -1,0 +1,156 @@
+/// Just enough of Blood's lexical grammar to walk over code without being fooled by strings,
+/// character literals or comments. Every function takes a byte offset and returns one.
+namespace abx_compiler
+
+/// Whether `c` can be part of an identifier.
+pub fn is_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128
+}
+
+pub fn is_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\n' || c == '\r' }
+
+/// Whether `needle` starts at byte `at` of `s`.
+pub fn at_text(s: str, at: u64, needle: str) -> bool {
+    let n = needle.len()
+    if at > s.len() || s.len() - at < n { return false }
+    for i in 0..n { if s.byte(at + i) != needle.byte(i) { return false } }
+    true
+}
+
+/// The end of the code in a tag that starts at `from`: the offset of its closing `%>`, or `None`
+/// when the text runs out first. A `%>` inside a string or character does not count; one inside a
+/// `//` comment does.
+pub fn find_tag_end(s: str, from: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        if at_text(s, i, "%>") { return .Some(i) }
+        if at_text(s, i, "//") {
+            while i < s.len() && s.byte(i) != '\n' {
+                if at_text(s, i, "%>") { return .Some(i) }
+                i += 1
+            }
+            continue
+        }
+        i = skip_piece(s, i) ?? return .None
+    }
+    .None
+}
+
+/// Steps over one string, character literal, word or byte of code. `None` when a string never ends.
+pub fn skip_piece(s: str, at: u64) -> Option<u64> {
+    let c = s.byte(at)
+    if c == '"' { return skip_string(s, at) }
+    if c == '\'' { return .Some(skip_char(s, at)) }
+    if is_word(c) {
+        let i = at
+        while i < s.len() && is_word(s.byte(i)) { i += 1 }
+        if i - at == 1 && c == 'r' && i < s.len() && (s.byte(i) == '"' || s.byte(i) == '#') {
+            if raw_string_end(s, i) is .Some(end) { return .Some(end) }
+            if s.byte(i) == '"' { return .None }
+        }
+        return .Some(i)
+    }
+    .Some(at + 1)
+}
+
+/// `at` is just past the `r` of `r"..."` or `r#"..."#`.
+fn raw_string_end(s: str, at: u64) -> Option<u64> {
+    let hashes: u64 = 0
+    let i = at
+    while i < s.len() && s.byte(i) == '#' { hashes += 1; i += 1 }
+    if i >= s.len() || s.byte(i) != '"' { return .None }
+    i += 1
+    while i < s.len() {
+        if s.byte(i) == '"' {
+            let seen: u64 = 0
+            while seen < hashes && i + 1 + seen < s.len() && s.byte(i + 1 + seen) == '#' { seen += 1 }
+            if seen == hashes { return .Some(i + 1 + hashes) }
+        }
+        i += 1
+    }
+    .None
+}
+
+fn skip_char(s: str, at: u64) -> u64 {
+    let i = at + 1
+    if i >= s.len() { return i }
+    if s.byte(i) == '\\' {
+        i += 2
+        while i < s.len() && s.byte(i) != '\'' && s.byte(i) != '\n' { i += 1 }
+        return if i < s.len() && s.byte(i) == '\'' { i + 1 } else { at + 1 }
+    }
+    i += 1
+    while i < s.len() && s.byte(i) >= 128 && s.byte(i) < 192 { i += 1 }
+    if i < s.len() && s.byte(i) == '\'' { i + 1 } else { at + 1 }
+}
+
+/// Steps over `"..."` or `"""..."""`, including code in `${...}`.
+fn skip_string(s: str, at: u64) -> Option<u64> {
+    let triple = at_text(s, at, "\"\"\"")
+    let i = if triple { at + 3 } else { at + 1 }
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '\\' || at_text(s, i, "$$$$") { i += 2; continue }
+        if c == '$' && i + 1 < s.len() && s.byte(i + 1) == '{' {
+            i = skip_hole(s, i + 2) ?? return .None
+            continue
+        }
+        if c == '"' {
+            if !triple { return .Some(i + 1) }
+            if at_text(s, i, "\"\"\"") { return .Some(i + 3) }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// `at` is just past `${`. Returns the offset after the matching `}`.
+fn skip_hole(s: str, at: u64) -> Option<u64> {
+    let depth: u64 = 1
+    let i = at
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '{' { depth += 1 }
+        if c == '}' {
+            depth -= 1
+            if depth == 0 { return .Some(i + 1) }
+        }
+        i = skip_piece(s, i) ?? return .None
+    }
+    .None
+}
+
+/// `s` as the inside of a Blood string literal.
+pub fn escape_literal(s: view str) -> str {
+    let out = std.text.with_capacity(s.len() + 16)
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let esc = match c {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '$' => "$$$$",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            _ => if c < 32 || c == 127 { "\\u{${std.enc.hex_str([c])}}" } else { "" },
+        }
+        if esc.len() > 0 {
+            out.push(s[start..i])
+            out.push(esc)
+            start = i + 1
+        }
+    }
+    out.push(s[start..s.len()])
+    out
+}
+
+/// 1-based line and column (in bytes) of offset `at`.
+pub fn position(s: str, at: u64) -> (u64, u64) {
+    let line: u64 = 1
+    let col: u64 = 1
+    for i in 0..at {
+        if s.byte(i) == '\n' { line += 1; col = 1 } else { col += 1 }
+    }
+    (line, col)
+}

@@ -1,0 +1,120 @@
+/// The web server host: one network thread, and a pool of workers that run the pages, so a slow
+/// page does not hold up other visitors.
+namespace abx.server
+
+pub struct Options { pub port: u16 = 8080, pub public: bool = false, pub workers: u64 = 4, pub max_in_flight: u64 = 256 }
+
+/// Every other route id is a page; Blood wants a different id for each registration.
+const HEALTH: u32 = 0
+
+layer Exchange.Pages(max_body: u64): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/_abx/health", HEALTH, http.BodyPlan.Discard)?
+        let id: u32 = 1
+        // Blood answers HEAD for every GET route itself.
+        for m in [http.Method.Get, .Post, .Put, .Patch, .Delete, .Options] {
+            b.add_with_plan(m, "/", id, http.BodyPlan.Worker { max_bytes: .Some(max_body) })?
+            b.add_with_plan(m, "/*path", id + 1, http.BodyPlan.Worker { max_bytes: .Some(max_body) })?
+            id += 2
+        }
+    }
+
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == HEALTH { return .Reply(http.Response.text(200, "ok")) }
+        .Reply(http.Response.html(meta.match_status, html.Html.raw_trusted(abx.error_page(meta.match_status, "", ""))))
+    }
+}
+
+layer WorkerHandler.Pages(set: abx.Settings, boot: str): http.WorkerHandler needs { abx.Site, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let started = std.sys.Clock.now()
+        let id = "$boot-${meta.request_id}"
+        let verb = http.method_name(req.method()).clone()
+        let .Some(page) = read_request(req, id, set) else {
+            return .Reply(http.Response.html(400, html.Html.raw_trusted(abx.error_page(400, "", id))))
+        }
+        let path = page.url_path.clone()
+        let res = abx.handle(move page, set)
+        abx.log_request(id, verb, path, res.code, started, res.fault)
+        .Reply(to_reply(move res, id))
+    }
+}
+
+/// Copies what a page needs out of the network buffer.
+fn read_request(req: http.Request, id: str, set: abx.Settings) -> Option<abx.Request> {
+    let raw = std.bytes.to_str(req.path()) ?? return .None
+    let path = abx.decode_path(raw)
+    let head = req.head.headers
+    let from = head.off.to_u64()
+    let lines = std.bytes.to_str(req.rx.view_of()[from..from + head.len.to_u64()]) ?? return .None
+    let headers: Vec<(str, str)> = []
+    for line in lines.split("\r\n") {
+        let whole = line.clone()
+        let colon = whole.find(":") ?? continue
+        let value = whole[colon + 1..whole.len()].clone()
+        let name = whole[0..colon].clone()
+        headers.push((std.text.ascii_lower_str(name).clone(), value.trim().clone()))
+    }
+    let page = abx.Request {
+        verb: http.method_name(req.method()).clone(), malformed: path is .None, url_path: path ?? "/", query_text: std.bytes.to_str(req.query()) ?? "",
+        headers, content: req.body_bytes().to_vec(), request_id: id.clone(),
+    }
+    if set.trust_proxy {
+        if page.header("x-forwarded-for") is .Some(list) {
+            // The last entry is the one our own proxy added.
+            let hops = list.split(",")
+            page.remote = hops[hops.len() - 1].trim().clone()
+        }
+        page.secure = (page.header("x-forwarded-proto") ?? "") == "https"
+    }
+    .Some(page)
+}
+
+fn to_reply(move res: abx.Response, id: str) -> http.Response {
+    let body: http.Body = if res.content.len() == 0 { .Empty } else { .Bytes(res.content.clone()) }
+    let out = http.Response { status: res.code, content_type: "", headers: "", body }
+    if res.content_type.len() > 0 { out = out.with_content_type(res.content_type) }
+    for h in res.headers { out = out.with_header(h.0, h.1) }
+    for c in res.cookies { out = out.with_added_header("Set-Cookie", c) }
+    out.with_header("x-request-id", id)
+}
+
+/// Serves until the process is told to stop, then lets open requests finish.
+pub fn run(set: abx.Settings, opt: Options) -> u8
+    needs { abx.Site, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks }
+{
+    let boot = std.text.show(std.sys.Process.pid())
+    let problem: str = ""
+    try {
+        provide { http.SseHub.None, WorkerHandler.Pages(set, boot) } {
+            let offload = http.OffloadOptions { max_in_flight: opt.max_in_flight, retry_after_secs: .Some(1) }
+            let pool = http.WorkerPool.new(http.WorkerConfig { workers: opt.workers, offload })?
+            defer pool.release()
+            let config = http.ServerConfig { addr: if opt.public { http.ANY_ADDR } else { http.LOOPBACK }, port: opt.port, config: http.Config { max_body: set.max_body } }
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer signals.close() ?? ()
+            let (srv, handle) = http.BoundServer.bind(move config)?
+            defer handle.release()
+            std.sys.Stdio.eprintln("abx: serving http://localhost:${opt.port}")
+            scope {
+                let work = fork { pool.run() }
+                provide { http.WorkerLane.FromPool(pool), Exchange.Pages(set.max_body), http.Ticker.None, http.PipeLane.None } {
+                    try { srv.run_on_signals(signals)? } catch {
+                        std.sys.IoError { kind, .. } => { problem = "$kind" }
+                        _ => { problem = "the server could not set up its routes; this is a bug in Antibiotic" }
+                    }
+                }
+                pool.close()
+                work.join_ok()
+            }
+        }
+    } catch {
+        http.WorkerLimitExceeded { limit, .. } => { problem = "this machine allows at most $limit workers" }
+        std.sys.IoError { kind, .. } => { problem = "could not listen on port ${opt.port}: $kind" }
+    }
+    if problem.len() > 0 {
+        std.sys.Stdio.eprintln("abx: $problem")
+        return 1
+    }
+    0
+}

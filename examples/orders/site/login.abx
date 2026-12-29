@@ -1,0 +1,14 @@
+<%@ page title="Sign in" methods="GET,POST" layout="/_layout.abx" %>
+<%-- An example of sessions only: it checks no password. --%>
+<%
+if Request.is_post() {
+    let name = (Request.form("name") ?? "").trim()
+    if name.len() > 0 {
+        Session.set("user", name)
+        Response.redirect(Request.form("next") ?? "/")
+        return
+    }
+}
+%>
+<h1>Sign in</h1>
+<form method="post"><label>Name <input name="name"></label> <button>Sign in</button></form>

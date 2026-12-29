@@ -1,0 +1,204 @@
+/// Turns .abx text into pieces: HTML, code, output, declarations and directives, with includes
+/// already replaced by the pieces of the file they name.
+namespace abx_compiler
+
+/// One file of the site. `path` is relative to the site folder, such as `folder_a/file_a.abx`.
+@derive(Eq, Show)
+pub struct Source { pub path: str, pub text: str }
+
+/// A problem in a page. `line` and `col` start at 1.
+@derive(Eq, Show)
+pub struct Problem { pub file: str, pub line: u64, pub col: u64, pub code: str, pub message: str }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Html, Code, Output, Raw, Decl, Directive }
+
+@derive(Eq, Show)
+pub struct Piece { pub kind: Kind, pub text: str, pub file: str, pub line: u64, pub col: u64 }
+
+@derive(Eq, Show)
+pub struct Directive { pub name: str, pub attrs: Vec<(str, str)> }
+
+const MAX_INCLUDE_DEPTH: u64 = 16
+
+pub fn find_source(sources: Vec<Source>, path: str) -> Option<u64> {
+    for i in 0..sources.len() { if sources[i].path == path { return .Some(i) } }
+    .None
+}
+
+/// Resolves `target` as written in `from`: from the site folder when it starts with `/`, else from
+/// the folder `from` is in. `None` when it would leave the site folder.
+pub fn resolve_path(from: str, target: str) -> Option<str> {
+    let parts: Vec<str> = []
+    if !target.starts_with("/") {
+        let dirs = from.split("/")
+        for i in 0..dirs.len() - 1 { parts.push(dirs[i].clone()) }
+    }
+    for p in target.split("/") {
+        match p {
+            "" | "." => {}
+            ".." => { if parts.len() == 0 { return .None }; let _ = parts.pop() ?? "" }
+            _ => { parts.push(p.clone()) }
+        }
+    }
+    .Some(std.text.join(parts, "/"))
+}
+
+/// The pieces of `path`, includes expanded.
+pub fn scan(sources: Vec<Source>, path: str, mut problems: Vec<Problem>) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    scan_into(sources, path, [], mut out, mut problems)
+    out
+}
+
+fn scan_into(sources: Vec<Source>, path: str, open: Vec<str>, mut out: Vec<Piece>, mut problems: Vec<Problem>) {
+    let .Some(idx) = find_source(sources, path) else { return }
+    let s = sources[idx].text.clone()
+    let i: u64 = if at_text(s, 0, "\u{feff}") { 3 } else { 0 }
+    let html = ""
+    let html_at = i
+    while i < s.len() {
+        if s.byte(i) != '<' || !at_text(s, i, "<%") {
+            let next = i + 1
+            while next < s.len() && s.byte(next) != '<' { next += 1 }
+            html.push(s[i..next])
+            i = next
+            continue
+        }
+        if at_text(s, i, "<%%") {
+            html.push("<%")
+            i += 3
+            continue
+        }
+        push_piece(mut out, .Html, move html, path, position(s, html_at))
+        html = ""
+        let at = position(s, i)
+        if at_text(s, i, "<%--") {
+            let end = s.find_from("--%>", i + 4) catch { _ => s.len() }
+            if end == s.len() {
+                problems.push(Problem { file: path.clone(), line: at.0, col: at.1, code: "ABX101", message: "this comment is never closed: add `--%>`" })
+                return
+            }
+            i = skip_newline(s, end + 4)
+            html_at = i
+            continue
+        }
+        let mark = if i + 2 < s.len() { s.byte(i + 2) } else { ' ' }
+        let kind: Kind = match mark {
+            '=' => .Output
+            '-' => .Raw
+            '!' => .Decl
+            '@' => .Directive
+            _ => .Code
+        }
+        let from = if kind is .Code { i + 2 } else { i + 3 }
+        let end: u64 = if kind is .Directive { find_directive_end(s, from) } else { find_tag_end(s, from) } ?? s.len()
+        if end >= s.len() {
+            problems.push(Problem { file: path.clone(), line: at.0, col: at.1, code: "ABX101", message: "this tag is never closed: add `%>`, and check for an unclosed string inside it" })
+            return
+        }
+        // `-%>` trims the newline after it
+        let trim = end > from && s.byte(end - 1) == '-' && !(kind is .Directive)
+        let body = s[from..if trim { end - 1 } else { end }].clone()
+        let body_at = position(s, from)
+        i = end + 2
+        if trim || kind is .Directive || kind is .Decl { i = skip_newline(s, i) }
+        html_at = i
+        if !(kind is .Directive) {
+            push_piece(mut out, kind, move body, path, body_at)
+            continue
+        }
+        match parse_directive(body) {
+            .Err(why) => {
+                problems.push(Problem { file: path.clone(), line: at.0, col: at.1, code: "ABX102", message: why.clone() })
+            }
+            .Ok(d) => {
+                if d.name != "include" {
+                    push_piece(mut out, .Directive, move body, path, at)
+                } else {
+                    include(sources, path, d, at, open, mut out, mut problems)
+                }
+            }
+        }
+    }
+    push_piece(mut out, .Html, move html, path, position(s, html_at))
+}
+
+fn include(sources: Vec<Source>, path: str, d: Directive, at: (u64, u64), open: Vec<str>, mut out: Vec<Piece>, mut problems: Vec<Problem>) {
+    let target = d.attr("file") ?? ""
+    let why: str = ""
+    if target.len() == 0 || d.attrs.len() != 1 {
+        why = "an include needs exactly one attribute: file=\"name.abx\""
+    } else {
+        match resolve_path(path, target) {
+            .None => { why = "`$target` is outside the site folder" }
+            .Some(p) => {
+                let chain = open.clone()
+                chain.push(path.clone())
+                if find_source(sources, p) is .None {
+                    why = "there is no file `$p` in the site folder"
+                } else if chain.contains(p) {
+                    why = "`$p` includes itself"
+                } else if chain.len() >= MAX_INCLUDE_DEPTH {
+                    why = "includes are nested more than $MAX_INCLUDE_DEPTH deep"
+                } else {
+                    scan_into(sources, p, chain, mut out, mut problems)
+                }
+            }
+        }
+    }
+    if why.len() > 0 {
+        problems.push(Problem { file: path.clone(), line: at.0, col: at.1, code: "ABX103", message: why })
+    }
+}
+
+fn push_piece(mut out: Vec<Piece>, kind: Kind, move text: str, file: str, at: (u64, u64)) {
+    if kind is .Html && text.len() == 0 { return }
+    out.push(Piece { kind, text: move text, file: file.clone(), line: at.0, col: at.1 })
+}
+
+fn skip_newline(s: str, at: u64) -> u64 {
+    if at_text(s, at, "\r\n") { at + 2 } else if at < s.len() && s.byte(at) == '\n' { at + 1 } else { at }
+}
+
+fn find_directive_end(s: str, from: u64) -> Option<u64> {
+    let quoted = false
+    for i in from..s.len() {
+        if s.byte(i) == '"' { quoted = !quoted }
+        if !quoted && at_text(s, i, "%>") { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Directive.attr(d: Directive, name: str) -> Option<str> {
+    for a in d.attrs { if a.0 == name { return .Some(a.1.clone()) } }
+    .None
+}
+
+/// Reads `name key="value" key="value"`.
+pub fn parse_directive(s: str) -> Result<Directive, str> {
+    let i: u64 = 0
+    let words: Vec<(str, str)> = []
+    let name = ""
+    while true {
+        while i < s.len() && is_space(s.byte(i)) { i += 1 }
+        if i >= s.len() { break }
+        let from = i
+        while i < s.len() && (is_word(s.byte(i)) || s.byte(i) == '-') { i += 1 }
+        if i == from { return .Err("unexpected `${s[i..s.floor_char_boundary(i + 1)]}` in a directive") }
+        let word = s[from..i].clone()
+        if name.len() == 0 { name = word; continue }
+        if i + 1 >= s.len() || s.byte(i) != '=' || s.byte(i + 1) != '"' {
+            return .Err("write $word=\"value\", with double quotes and no spaces around `=`")
+        }
+        let start = i + 2
+        i = start
+        while i < s.len() && s.byte(i) != '"' { i += 1 }
+        if i >= s.len() { return .Err("the value of `$word` has no closing quote") }
+        for w in words { if w.0 == word { return .Err("`$word` is given twice") } }
+        words.push((word, s[start..i].clone()))
+        i += 1
+    }
+    if name.len() == 0 { return .Err("a directive needs a name, such as <%@ page title=\"Home\" %>") }
+    .Ok(Directive { name, attrs: words })
+}

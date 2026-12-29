@@ -1,0 +1,53 @@
+namespace mini.workers
+
+pub shareable service Pages { fn serve(q: str) -> (u16, str); }
+pub layer Pages.PerRequest(path: str): Pages needs { std.sys.Fs, std.sys.Clock } {
+    fn serve(q: str) -> (u16, str) {
+        try {
+            provide { sql.sqlite.Open(path, sql.sqlite.OpenOptions {}) } {
+                let out = html.begin(4, 64)
+                let r = mini.probe.Resp {}
+                mini.probe.page_a(mut out, mut r, q)
+                (r.status, out.finish().into_str())
+            }
+        } catch { _ => (503, "") }
+    }
+}
+
+layer Exchange.Pages: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/p", 0, http.BodyPlan.Worker {})?
+    }
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(http.Response.status(meta.match_status))
+    }
+}
+layer WorkerHandler.Pages: http.WorkerHandler needs { Pages } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let f = http.Form.parse(std.bytes.to_str(req.query()) ?? "")
+        let r = Pages.serve(http.Form.get_cloned(f, "q") ?? "0")
+        http.Outcome.Reply(http.Response.html(r.0, html.Html.raw_trusted(r.1)))
+    }
+}
+
+pub fn main() fails { std.sys.IoError, sql.Error, http.WorkerLimitExceeded } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None } {
+        provide { sql.sqlite.Open("/tmp/probe.db", sql.sqlite.OpenOptions {}) } {
+            sql.exec_script("CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY, total INTEGER); INSERT INTO orders(total) VALUES (50)")?
+        }
+        provide { Pages.PerRequest("/tmp/probe.db"), WorkerHandler.Pages } {
+            let pool = http.WorkerPool.new(http.WorkerConfig { workers: 4, offload: http.OffloadOptions { max_in_flight: 256 } })?
+            defer pool.release()
+            let (srv, handle) = http.BoundServer.bind(http.ServerConfig { port: 8300 })?
+            defer handle.release()
+            scope {
+                let t = fork { pool.run() }
+                provide { http.WorkerLane.FromPool(pool), Exchange.Pages, http.Ticker.None, http.PipeLane.None } {
+                    try { srv.run()? } catch { _ => {} }
+                }
+                pool.close()
+                t.join_ok()
+            }
+        }
+    }
+}

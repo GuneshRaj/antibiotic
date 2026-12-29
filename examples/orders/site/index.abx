@@ -1,0 +1,30 @@
+<%@ page title="Orders" layout="/_layout.abx" %>
+<%@ include file="_schema.abx" %>
+<%
+ready()?
+let min = std.num.parse_i64(Request.query("min") ?? "0") ?? 0
+let rows = sql"SELECT id, customer, total, state FROM orders WHERE total >= $min ORDER BY id".query_as<Order>()?
+%>
+<h1><%= Page.title %></h1>
+<form><label>At least <input name="min" value="<%= min %>"></label> <button>Filter</button></form>
+<% if rows.len() == 0 { %>
+  <p>No orders yet.</p>
+<% } else { %>
+  <table>
+  <tr><th>Customer</th><th>Total</th><th>State</th></tr>
+  <% for o in rows { %>
+    <tr class="<%= if o.total > 100 { "big" } else { "small" } %>">
+      <td><a href="/order/<%= o.id %>"><%= o.customer %></a></td>
+      <td>$<%= o.total %></td>
+      <td>
+        <% match o.state { %>
+          <% "paid" => { %>Paid<% } %>
+          <% _ => { %>Waiting for payment<% } %>
+        <% } %>
+      </td>
+    </tr>
+  <% } %>
+  </table>
+<% } %>
+<script>const orders = <%= html.json(rows) %>;</script>
+<p><a href="/new">New order</a></p>

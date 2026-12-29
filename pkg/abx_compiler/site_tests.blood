@@ -1,0 +1,138 @@
+namespace abx_compiler
+
+fn src(path: str, text: str) -> Source { Source { path: path.clone(), text: text.clone() } }
+
+fn build(files: Vec<Source>) -> Site { compile_site(files, Options { db: true, sessions: true }, []) }
+
+/// The codes and places of every problem, such as `ABX104 a.abx:2:3`.
+fn found(files: Vec<Source>) -> str {
+    let out: Vec<str> = []
+    for p in build(files).problems { out.push("${p.code} ${p.file}:${p.line}:${p.col}") }
+    std.text.join(out, "; ")
+}
+
+fn body(page: str) -> str { build([src("a.abx", page)]).units[0].blood.clone() }
+
+test "tags become calls" {
+    let b = body("<b><%= x %></b><%- y %><%-- hidden --%><%% z")
+    assert b.contains("out.lit(\"<b>\")\n        out.val( x )\n        out.lit(\"</b>\")\n        out.raw( y )")
+    assert !b.contains("hidden")
+    assert b.contains("out.lit(\"<% z\")")
+}
+
+test "declarations come before the page function" {
+    let b = body("<p><%! struct S { n: u64 } %></p>")
+    assert (b.find("struct S") ?? 9999) < (b.find("pub fn render") ?? 0)
+}
+
+test "dollar signs and quotes in HTML stay as written" {
+    assert body("cost $$5 \"now\" \\").contains("out.lit(\"cost $$$$5 \\\"now\\\" \\\\\")")
+}
+
+test "trimmed tags swallow one newline" {
+    assert body("<i><% f() -%>\nx").contains("out.lit(\"x\")")
+    assert body("<i><% f() %>\nx").contains("out.lit(\"\\nx\")")
+}
+
+test "a commented expression keeps its closing parenthesis" {
+    assert body("<%= x // why %>").contains("out.val( x // why \n)")
+}
+
+test "whitespace between match arms is dropped and text is refused" {
+    let ok = "<% match k { %>\n  <% .A => { %>a<% } %>\n  <% .B => { %>b<% } %>\n<% } %>"
+    assert found([src("a.abx", ok)]) == ""
+    assert body(ok).contains("match k { \n .A => { \n")
+    assert found([src("a.abx", "<% match k { %>\n oops <% .A => { } } %>")]) == "ABX105 a.abx:1:16"
+}
+
+test "block mistakes point at the page" {
+    assert found([src("a.abx", "<p>\n<% if x { %>\n</p>")]) == "ABX106 a.abx:2:9"
+    assert found([src("a.abx", "<p>\n<% } %>")]) == "ABX107 a.abx:2:4"
+    assert found([src("a.abx", "<% if x { %>1<% } %>\n<% else { %>2<% } %>")]) == "ABX104 a.abx:2:3"
+    assert found([src("a.abx", "ok\n  <% let a = \"x %>")]) == "ABX101 a.abx:2:3"
+    assert found([src("a.abx", "<%=  %>")]) == "ABX109 a.abx:1:4"
+}
+
+test "braces in strings, characters and comments do not count" {
+    assert found([src("a.abx", "<% let a = \"}\"; let c = '{' // }\n %>x")]) == ""
+}
+
+test "includes share the page and report their own file" {
+    let site = build([src("a.abx", "<%@ include file=\"inc/_h.abx\" %>\n<p>"), src("inc/_h.abx", "<h1>\n<%= t %></h1>")])
+    assert site.problems.len() == 0
+    let u = site.units[0].clone()
+    let line: u64 = 0
+    let all = u.blood.lines()
+    for i in 0..all.len() { if all[i].contains("out.val( t )") { line = i + 1 } }
+    assert map_back(u, line, 18) == .Some(("inc/_h.abx", 2, 5))
+}
+
+test "bad includes are explained" {
+    assert found([src("a.abx", "<%@ include file=\"../x.abx\" %>")]) == "ABX103 a.abx:1:1"
+    assert found([src("a.abx", "<%@ include file=\"no.abx\" %>")]) == "ABX103 a.abx:1:1"
+    assert found([src("a.abx", "<%@ include file=\"_b.abx\" %>"), src("_b.abx", "<%@ include file=\"_b.abx\" %>")]) == "ABX103 _b.abx:1:1"
+}
+
+test "unknown options are errors" {
+    assert found([src("a.abx", "<%@ page titel=\"x\" %>")]) == "ABX102 a.abx:1:1"
+    assert found([src("a.abx", "<%@ pag title=\"x\" %>")]) == "ABX102 a.abx:1:1"
+    assert found([src("a.abx", "<%@ page methods=\"GET,FETCH\" %>")]) == "ABX102 a.abx:1:1"
+    assert found([src("a.abx", "<%@ page title='x' %>")]) == "ABX102 a.abx:1:1"
+}
+
+test "files become URLs" {
+    assert url_of("index.abx") == .Ok("/")
+    assert url_of("folder_a/file_a.abx") == .Ok("/folder_a/file_a")
+    assert url_of("folder_a/index.abx") == .Ok("/folder_a")
+    assert url_of("user/[id].abx") == .Ok("/user/{id}")
+    assert url_of("user/[id]x.abx").is_err()
+}
+
+test "two files cannot answer one URL" {
+    assert found([src("a.abx", "x"), src("a/index.abx", "y")]) == "ABX110 a/index.abx:1:1"
+    assert found([src("u/[id].abx", "x"), src("u/[name].abx", "y")]) == "ABX110 u/[name].abx:1:1"
+}
+
+test "underscore files have no URL" {
+    let site = build([src("index.abx", "x"), src("_part.abx", "y"), src("_lib/z.abx", "y")])
+    assert site.routes.len() == 1
+}
+
+test "generated names never collide" {
+    assert unit_name("a/b.abx") != unit_name("a_b.abx")
+    assert unit_name("A.abx") != unit_name("a.abx")
+}
+
+test "risky code is advice, not an error" {
+    let site = build([src("a.abx", "<% let x = rows[0]\n sql.exec(\"DELETE FROM t WHERE id = $$id\") %>")])
+    assert found([src("a.abx", "<% let x = rows[0]\n sql.exec(\"DELETE FROM t WHERE id = $$id\") %>")]) == "ABX201 a.abx:1:16; ABX202 a.abx:2:2"
+    for p in site.problems { assert !p.is_error() }
+    assert found([src("a.abx", "<% sql.query_one<T>(\"SELECT ?\", [a]) %>")]) == ""
+}
+
+test "switched-off features are explained" {
+    let site = compile_site([src("a.abx", "<% Session.clear() %><%= sql\"SELECT 1\" %>")], Options {}, [])
+    assert site.problems.len() == 2
+    assert site.problems[0].code == "ABX108" && site.problems[1].code == "ABX113"
+}
+
+test "Windows line endings and a byte-order mark are accepted" {
+    let b = body("\u{feff}<%@ page title=\"T\" %>\r\n<% let a: u64 = 1\r\n let c: u64 = 2 %>")
+    assert b.contains(" let a: u64 = 1\n let c: u64 = 2 ")
+    assert !b.contains("\r") && !b.contains("\u{feff}")
+}
+
+test "Chinese, Malay and emoji text survive" {
+    assert body("<p>你好, apa khabar 🎉</p>").contains("你好, apa khabar 🎉")
+}
+
+test "every map covers every generated line" (seed: u64, mut random: std.Tape) {
+    let bits = ["<p>", "\n", "<% a %>", "<%= b %>", "<% if x { %>", "<% } %>", "\"", "$$", "<%", "%>", "<%@ page title=\"t\" %>", "// ", "{", "}", "你", "<%! fn f() {} %>", "<%= c // d\n %>", "\r\n", "<%-- z --%>", "-%>"]
+    let page = ""
+    for _ in 0..random.pick(30) { page.push(bits[random.pick(bits.len())]) }
+    let site = build([src("a.abx", page)])
+    let u = site.units[0].clone()
+    let lines: u64 = 0
+    for i in 0..u.blood.len() { if u.blood.byte(i) == '\n' { lines += 1 } }
+    assert lines == u.map.len()
+}

@@ -1,0 +1,3 @@
+<%@ page methods="POST" %>
+<% Session.clear()
+Response.redirect("/") %>

@@ -1,0 +1,7 @@
+namespace spike
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, Site.Pages, App.Site } {
+        http.serve(8080)?
+    }
+}

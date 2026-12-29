@@ -1,0 +1,50 @@
+namespace mini.pgw
+
+pub shareable service Pages { fn serve(q: str) -> (u16, str); }
+pub layer Pages.PerRequest(pool: sql.pg.Pool): Pages needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn serve(q: str) -> (u16, str) {
+        provide { sql.pg.Pooled(pool) } {
+            let out = html.begin(4, 64)
+            let r = mini.probe.Resp {}
+            mini.probe.page_a(mut out, mut r, q)
+            (r.status, out.finish().into_str())
+        }
+    }
+}
+
+layer Exchange.Pages: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/p", 0, http.BodyPlan.Worker {})?
+    }
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(http.Response.status(meta.match_status))
+    }
+}
+layer WorkerHandler.Pages: http.WorkerHandler needs { Pages } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let f = http.Form.parse(std.bytes.to_str(req.query()) ?? "")
+        let r = Pages.serve(http.Form.get_cloned(f, "q") ?? "0")
+        http.Outcome.Reply(http.Response.html(r.0, html.Html.raw_trusted(r.1)))
+    }
+}
+
+pub fn main() fails { std.sys.IoError, sql.Error, http.WorkerLimitExceeded } {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None } {
+        let db = sql.pg.Pool.open_url("postgres://abx:local_test_only@127.0.0.1:5432/abx?sslmode=disable")?
+        defer db.close()
+        provide { Pages.PerRequest(db), WorkerHandler.Pages } {
+            let pool = http.WorkerPool.new(http.WorkerConfig { workers: 4, offload: http.OffloadOptions { max_in_flight: 256 } })?
+            defer pool.release()
+            let (srv, handle) = http.BoundServer.bind(http.ServerConfig { port: 8300 })?
+            defer handle.release()
+            scope {
+                let t = fork { pool.run() }
+                provide { http.WorkerLane.FromPool(pool), Exchange.Pages, http.Ticker.None, http.PipeLane.None } {
+                    try { srv.run()? } catch { _ => {} }
+                }
+                pool.close()
+                t.join_ok()
+            }
+        }
+    }
+}

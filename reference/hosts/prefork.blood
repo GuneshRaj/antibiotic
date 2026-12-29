@@ -1,0 +1,13 @@
+namespace spike.prefork
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict } {
+    provide { std.sys.Host, spike.Site.Pages, spike.App.Site } {
+        let port = std.num.parse_u64(std.os.env("PORT") ?? "8080") ?? 8080
+        let pair = http.BoundServer.bind(http.ServerConfig { port: port.to_u16(), reuseport: true })?
+        let (srv, handle) = move pair
+        defer handle.release()
+        provide { http.Exchange.FromApp, http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            srv.run()?
+        }
+    }
+}

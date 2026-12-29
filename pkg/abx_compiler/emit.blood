@@ -1,0 +1,303 @@
+/// Turns pieces into a Blood file, one per page or layout, with a map from each generated line to
+/// the page line it came from.
+namespace abx_compiler
+
+@derive(Copy, Eq, Show)
+pub enum PageKind { Html, Json, Text }
+
+/// How the generated page handles a failure that reaches its end. Only the Blood compiler knows
+/// which failures those are, so abx starts simple and changes this until the page type-checks.
+@derive(Eq, Show)
+pub struct Catch {
+    /// Entries of [[KNOWN_FAILURES]], by position, that get an arm of their own.
+    pub known: Vec<u64> = []
+    pub rest: Rest = .Show
+}
+
+/// What to do with failures that have no arm of their own: print the one type left, admit there are
+/// several types, or nothing because there are none.
+@derive(Copy, Eq, Show)
+pub enum Rest { Show, Silent, Absent }
+
+/// Failures pages meet often: a pattern, and how to put it in words.
+pub const KNOWN_FAILURES: [(str, str); 5] = [
+    ("std.Malformed { .. }", "a value is not in the expected form (std.Malformed)"),
+    ("std.Overflow { .. }", "a number is too large (std.Overflow)"),
+    ("std.NotFound { .. }", "something was not found (std.NotFound)"),
+    ("std.json.Bad { .. }", "the JSON is not valid or does not match (std.json.Bad)"),
+    ("std.sys.IoError { .. }", "a file or network operation failed (std.sys.IoError)"),
+]
+
+pub fn Catch.all() -> Catch { Catch { known: [0, 1, 2, 3, 4], rest: .Show } }
+
+/// Where a generated line came from. `line` is 0 for lines Antibiotic wrote itself. A column in the
+/// page is the generated column plus `shift`.
+@derive(Eq, Show)
+pub struct MapLine { pub file: str, pub line: u64, pub shift: i64 }
+
+@derive(Eq, Show)
+pub struct Unit {
+    /// The page's path in the site folder.
+    pub source: str
+    /// The last part of its namespace, and its generated file name.
+    pub name: str
+    pub kind: PageKind
+    pub title: str
+    pub methods: Vec<str>
+    pub csrf: bool
+    /// Path of the layout file.
+    pub layout: Option<str>
+    pub blood: str
+    pub map: Vec<MapLine>
+}
+
+@derive(Eq, Show)
+pub struct Options { pub db: bool = false, pub sessions: bool = false }
+
+/// `folder_a/file-b.abx` as an identifier. Different paths always give different names.
+pub fn unit_name(path: str) -> str {
+    let out = if is_private(path) { "l_" } else { "p_" }
+    let stem = if path.ends_with(".abx") { path[0..path.len() - 4].clone() } else { path.clone() }
+    for i in 0..stem.len() {
+        let c = stem.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            out.push(stem[i..i + 1])
+        } else {
+            out.push("_")
+            out.push(std.enc.hex_str([c]))
+        }
+    }
+    out
+}
+
+/// Files and folders that start with `_` have no URL.
+pub fn is_private(path: str) -> bool {
+    for part in path.split("/") { if part.starts_with("_") { return true } }
+    false
+}
+
+struct Emitter { text: str = "", map: Vec<MapLine> = [], page: str = "" }
+
+fn Emitter.own(mut e: Emitter, line: str) {
+    e.text.push(line)
+    e.text.push("\n")
+    e.map.push(MapLine { file: "", line: 0, shift: 0 })
+}
+
+/// Adds author code after `before` and followed by `after`.
+fn Emitter.code(mut e: Emitter, before: str, p: Piece, after: str) {
+    let lines = p.text.split("\n")
+    for k in 0..lines.len() {
+        let first = k == 0
+        if first { e.text.push(before) }
+        let line = lines[k].clone()
+        if line.ends_with("\r") { line = line[0..line.len() - 1].clone() }
+        e.text.push(line)
+        if k + 1 == lines.len() { e.text.push(after) }
+        e.text.push("\n")
+        let shift: i64 = if first { p.col.to_i64() - 1 - before.len().to_i64() } else { 0 }
+        e.map.push(MapLine { file: p.file.clone(), line: p.line + k, shift })
+    }
+}
+
+const LITERAL_CHUNK: u64 = 8_000
+
+fn Emitter.literal(mut e: Emitter, call: str, p: Piece) {
+    let from: u64 = 0
+    while from < p.text.len() {
+        let to = p.text.len()
+        if to - from > LITERAL_CHUNK { to = p.text.floor_char_boundary(from + LITERAL_CHUNK) }
+        e.text.push("        $call(\"")
+        e.text.push(escape_literal(p.text[from..to]))
+        e.text.push("\")\n")
+        e.map.push(MapLine { file: p.file.clone(), line: p.line + position(p.text, from).0 - 1, shift: 0 })
+        from = to
+    }
+}
+
+fn blank(s: str) -> bool {
+    for i in 0..s.len() { if !is_space(s.byte(i)) { return false } }
+    true
+}
+
+/// Translates the page or layout at `path`. Problems whose code starts with `ABX2` are advice.
+pub fn compile_unit(sources: Vec<Source>, path: str, options: Options, catching: Catch, mut problems: Vec<Problem>) -> Unit {
+    let pieces = scan(sources, path, mut problems)
+    let u = Unit { source: path.clone(), name: unit_name(path), kind: .Html, title: "", methods: ["GET"], csrf: true, layout: .None, blood: "", map: [] }
+    read_page_settings(sources, pieces, mut u, mut problems)
+
+    let e = Emitter {}
+    e.own("// Generated by Antibiotic from $path. Edit that file, not this one.")
+    e.own("namespace site.${u.name}")
+    for p in pieces { if p.kind is .Decl { e.code("", p, "") } }
+    let needs = if options.db { "std.sys.Clock, sql.Db" } else { "std.sys.Clock" }
+    e.own("pub fn render(mut out: abx.Out, Request: abx.Request, mut Response: abx.Response, mut Session: abx.Session, mut Page: abx.Page, App: abx.App) needs { $needs } {")
+    let is_text = !(u.kind is .Html)
+    let catches = catching.known.len() > 0 || !(catching.rest is .Absent)
+    if catches { e.own("    try {") }
+    let blocks = Blocks {}
+    let started = false
+    let last_was_code = false
+    for p in pieces {
+        match p.kind {
+            .Decl | .Directive => {}
+            .Html => {
+                if blocks.in_match() {
+                    if !blank(p.text) { html_in_match(p, mut problems) }
+                } else if (started || !blank(p.text)) && !(u.kind is .Json && blank(p.text)) {
+                    if u.kind is .Json {
+                        problems.push(Problem { file: p.file.clone(), line: p.line, col: p.col, code: "ABX112", message: "a json page cannot contain text outside tags: use Response.json(value)" })
+                    }
+                    started = true
+                    e.literal(if is_text { "out.text" } else { "out.lit" }, p)
+                    last_was_code = false
+                }
+            }
+            .Output | .Raw => {
+                started = true
+                last_was_code = false
+                if blocks.in_match() { html_in_match(p, mut problems) }
+                if blank(p.text) {
+                    problems.push(Problem { file: p.file.clone(), line: p.line, col: p.col, code: "ABX109", message: "this output tag is empty" })
+                } else {
+                    check_words(p, options, mut problems)
+                    let call = if p.kind is .Raw { "out.raw(" } else if is_text { "out.show(" } else { "out.val(" }
+                    // A comment would swallow the closing parenthesis.
+                    e.code("        $call", p, if uses_comment(p.text) { "\n)" } else { ")" })
+                    if uses_comment(p.text) { e.map.push(MapLine { file: p.file.clone(), line: p.line, shift: 0 }) }
+                }
+            }
+            .Code => {
+                let body = p.text.trim()
+                if starts_with_word(body, "else") && !last_was_code {
+                    problems.push(Problem { file: p.file.clone(), line: p.line, col: p.col, code: "ABX104", message: "keep `} else {` together in one tag" })
+                }
+                check_words(p, options, mut problems)
+                if blocks.read(p) is .Some(at) {
+                    let where = piece_position(p, at)
+                    problems.push(Problem { file: p.file.clone(), line: where.0, col: where.1, code: "ABX107", message: "this `}` closes nothing" })
+                    break
+                }
+                e.code("", p, "")
+                last_was_code = true
+            }
+        }
+    }
+    for b in blocks.open {
+        problems.push(Problem { file: b.file.clone(), line: b.line, col: b.col, code: "ABX106", message: "this `{` is never closed: add <% } %>" })
+    }
+    // The page may end in an expression with a value, such as `...exec()?`, which is not its result.
+    e.own("    ()")
+    if catches {
+        let source = escape_literal(path)
+        e.own("    } catch {")
+        for k in catching.known {
+            let f = KNOWN_FAILURES[k]
+            e.own("        ${f.0} => { Response.page_failed(\"$source\", \"${f.1}\") }")
+        }
+        match catching.rest {
+            .Absent => {}
+            .Show => { e.own("        abx_error => { Response.page_failed(\"$source\", \"$$abx_error\") }") }
+            .Silent => { e.own("        _ => { Response.page_failed(\"$source\", \"\") }") }
+        }
+        e.own("    }")
+    }
+    e.own("}")
+    u.blood = e.text
+    u.map = e.map
+    u
+}
+
+fn uses_comment(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if at_text(s, i, "//") { return true }
+        i = skip_piece(s, i) ?? return false
+    }
+    false
+}
+
+fn starts_with_word(s: str, w: str) -> bool {
+    s.starts_with(w) && (s.len() == w.len() || !is_word(s.byte(w.len())))
+}
+
+fn html_in_match(p: Piece, mut problems: Vec<Problem>) {
+    problems.push(Problem { file: p.file.clone(), line: p.line, col: p.col, code: "ABX105", message: "page text between the arms of a `match` belongs to no arm: put it inside an arm's { }, as in <% .Paid => { %>text<% } %>" })
+}
+
+fn check_words(p: Piece, options: Options, mut problems: Vec<Problem>) {
+    if !options.sessions && uses_word(p.text, "Session") {
+        problems.push(Problem { file: p.file.clone(), line: p.line, col: p.col, code: "ABX108", message: "sessions are off: add `enabled = true` under [session] in abx.toml" })
+    }
+    if !options.db && uses_word(p.text, "sql") {
+        problems.push(Problem { file: p.file.clone(), line: p.line, col: p.col, code: "ABX113", message: "no database is set: add [db] kind = \"sqlite\" or \"postgres\" to abx.toml" })
+    }
+    risks(p, mut problems)
+}
+
+const METHODS: [str; 6] = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+
+fn read_page_settings(sources: Vec<Source>, pieces: Vec<Piece>, mut u: Unit, mut problems: Vec<Problem>) {
+    let seen = false
+    for p in pieces {
+        if !(p.kind is .Directive) { continue }
+        let .Ok(d) = parse_directive(p.text) else { continue }
+        let bad: Vec<str> = []
+        if d.name != "page" {
+            bad.push("there is no `${d.name}` directive: use page or include")
+        } else if p.file != u.source {
+            bad.push("an included file cannot set page options")
+        } else if seen {
+            bad.push("a page can have only one page directive")
+        } else {
+            seen = true
+            for a in d.attrs { page_setting(sources, a.0, a.1, mut u, mut bad) }
+        }
+        for why in bad {
+            problems.push(Problem { file: p.file.clone(), line: p.line, col: p.col, code: "ABX102", message: why.clone() })
+        }
+    }
+}
+
+fn page_setting(sources: Vec<Source>, key: str, value: str, mut u: Unit, mut bad: Vec<str>) {
+    match key {
+        "title" => { u.title = value.clone() }
+        "methods" => {
+            let list: Vec<str> = []
+            for raw in value.split(",") {
+                let m = std.text.ascii_upper_str(raw.trim())
+                let known = false
+                for k in METHODS { if k == m { known = true } }
+                if !known { bad.push("`$m` is not a method: use GET, POST, PUT, PATCH, DELETE or OPTIONS") } else if !list.contains(m) { list.push(m) }
+            }
+            u.methods = list
+        }
+        "type" => {
+            match value {
+                "html" => { u.kind = .Html }
+                "json" => { u.kind = .Json }
+                "text" => { u.kind = .Text }
+                _ => { bad.push("type must be html, json or text") }
+            }
+        }
+        "csrf" => {
+            match value {
+                "on" => { u.csrf = true }
+                "off" => { u.csrf = false }
+                _ => { bad.push("csrf must be on or off") }
+            }
+        }
+        "layout" => {
+            if is_private(u.source) { bad.push("a layout cannot have a layout"); return }
+            match resolve_path(u.source, value) {
+                .Some(p) => {
+                    if find_source(sources, p) is .None { bad.push("there is no layout file `$p`") }
+                    else if !is_private(p) { bad.push("a layout's name must start with `_`") }
+                    else { u.layout = .Some(p) }
+                }
+                .None => { bad.push("`$value` is outside the site folder") }
+            }
+        }
+        _ => { bad.push("`$key` is not a page option: use title, methods, type, layout or csrf") }
+    }
+}

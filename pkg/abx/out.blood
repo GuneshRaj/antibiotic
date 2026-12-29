@@ -1,0 +1,54 @@
+/// Where a page writes. HTML pages go through Blood's context-aware writer, which escapes each
+/// value for the place it lands: text, attribute, URL, script or style.
+namespace abx
+
+pub struct Out { priv page: html.Interpolator, priv plain: str }
+
+pub fn Out.html() -> Out { Out { page: html.begin(16, 4_096), plain: "" } }
+pub fn Out.plain() -> Out { Out { page: html.begin(0, 0), plain: "" } }
+
+/// Markup written in the page itself.
+pub fn Out.lit(mut o: Out, s: str) { o.page.lit(s) }
+/// A value from code, escaped.
+pub fn Out.val<T: html.Render>(mut o: Out, v: T) { o.page.val(v) }
+/// Markup from code. Only `html.Html` is accepted, so plain text cannot arrive here by accident.
+pub fn Out.raw(mut o: Out, v: html.Html) { o.page.html(v) }
+
+pub fn Out.text(mut o: Out, s: str) { o.plain.push(s) }
+pub fn Out.show<T: std.Show>(mut o: Out, v: T) { o.plain.push("$v") }
+pub fn Out.into_text(move o: Out) -> str {
+    let Out { plain, .. } = o
+    plain
+}
+
+/// The finished page. In development a value in an unsafe place is an error; in production it is
+/// left out or neutralised, and only a page that cannot be written at all fails.
+pub fn Out.finish(move o: Out, strict: bool) -> Result<html.Html, str> {
+    let Out { page, .. } = o
+    if strict {
+        return try { .Ok(page.finish_strict()?) } catch { e => .Err(explain(e)) }
+    }
+    .Ok(page.finish())
+}
+
+fn explain(e: html.Error) -> str {
+    match e {
+        .UnsafeUrl(v) => "`$v` is not a safe link, so it cannot go in a URL attribute"
+        .DisallowedHole(c) => "a value cannot be written here ($c): inside <script>, put text between quotes or use <%= html.json(value) %>"
+        .MalformedTemplate(at) => "the HTML is cut off or malformed around byte $at: look for an unclosed tag, quote, <script> or <style>"
+        _ => "$e"
+    }
+}
+
+/// What a page can read and change about itself, and what a layout receives.
+pub struct Page { pub title: str = "", pub body: html.Html = html.Html.empty() }
+
+pub fn Page.titled(title: str) -> Page { Page { title: title.clone(), body: html.Html.empty() } }
+
+/// Finishes the page into `body` for its layout. Answers false when that failed.
+pub fn Page.fill(mut p: Page, move out: Out, mut res: Response, app: App, source: str) -> bool {
+    match out.finish(app.dev) {
+        .Ok(h) => { p.body = h; true }
+        .Err(why) => { res.page_failed(source, why); false }
+    }
+}

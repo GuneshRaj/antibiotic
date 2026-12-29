@@ -1,0 +1,6 @@
+<%@ page type="json" %>
+<%@ include file="../_schema.abx" %>
+<%
+ready()?
+Response.json(sql"SELECT id, customer, total, state FROM orders ORDER BY id".query_as<Order>()?)
+%>

@@ -1,0 +1,76 @@
+/// The request a page sees. It is plain data, so both hosts can build one and tests can too.
+namespace abx
+
+pub struct Request {
+    pub verb: str = "GET"
+    /// The decoded path, without the query.
+    pub url_path: str = "/"
+    pub query_text: str = ""
+    /// Lower-case names, in the order they arrived.
+    pub headers: Vec<(str, str)> = []
+    pub content: Vec<u8> = []
+    pub params: Vec<(str, str)> = []
+    pub remote: str = ""
+    pub secure: bool = false
+    pub request_id: str = ""
+    /// The URL cannot be read, so the answer is 400.
+    pub malformed: bool = false
+}
+
+pub fn Request.method(r: Request) -> str { r.verb.clone() }
+pub fn Request.is_post(r: Request) -> bool { r.verb == "POST" }
+pub fn Request.path(r: Request) -> str { r.url_path.clone() }
+pub fn Request.client_ip(r: Request) -> str { r.remote.clone() }
+pub fn Request.is_https(r: Request) -> bool { r.secure }
+pub fn Request.id(r: Request) -> str { r.request_id.clone() }
+
+fn pick(pairs: Vec<(str, str)>, name: str) -> Option<str> {
+    for p in pairs { if p.0 == name { return .Some(p.1.clone()) } }
+    .None
+}
+
+fn pick_all(pairs: Vec<(str, str)>, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in pairs { if p.0 == name { out.push(p.1.clone()) } }
+    out
+}
+
+/// A value from the URL's query, or `None` when it is absent.
+pub fn Request.query(r: Request, name: str) -> Option<str> { pick(http.Form.parse(r.query_text), name) }
+pub fn Request.query_all(r: Request, name: str) -> Vec<str> { pick_all(http.Form.parse(r.query_text), name) }
+
+/// The fields of a posted form; empty for any other kind of body.
+pub fn Request.form_fields(r: Request) -> Vec<(str, str)> {
+    let kind = std.text.ascii_lower_str(r.header("content-type") ?? "")
+    if !kind.starts_with("application/x-www-form-urlencoded") { return [] }
+    http.Form.parse(r.body())
+}
+
+pub fn Request.form(r: Request, name: str) -> Option<str> { pick(r.form_fields(), name) }
+pub fn Request.form_all(r: Request, name: str) -> Vec<str> { pick_all(r.form_fields(), name) }
+
+pub fn Request.header(r: Request, name: str) -> Option<str> { pick(r.headers, std.text.ascii_lower_str(name)) }
+
+pub fn Request.cookie(r: Request, name: str) -> Option<str> {
+    for h in r.headers {
+        if h.0 == "cookie" { if http.Cookie.get(h.1, name) is .Some(v) { return .Some(v) } }
+    }
+    .None
+}
+
+/// A part of the URL named in the file name: `id` for `user/[id].abx`.
+pub fn Request.param(r: Request, name: str) -> Option<str> { pick(r.params, name) }
+
+/// The body as text, or `""` when it is not UTF-8.
+pub fn Request.body(r: Request) -> str { std.bytes.to_str(r.content.view_of()) ?? "" }
+pub fn Request.bytes(r: Request) -> Vec<u8> { r.content.clone() }
+
+/// The body read as JSON into `T`.
+pub fn Request.json<T: std.Json>(r: Request) -> T fails { std.json.Bad } { std.json.decode<T>(r.body())? }
+
+pub fn Request.clone_request(r: Request) -> Request {
+    Request {
+        verb: r.verb.clone(), url_path: r.url_path.clone(), query_text: r.query_text.clone(), headers: r.headers.clone(),
+        content: r.content.clone(), params: r.params.clone(), remote: r.remote.clone(), secure: r.secure, request_id: r.request_id.clone(), malformed: r.malformed,
+    }
+}

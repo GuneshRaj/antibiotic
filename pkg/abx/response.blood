@@ -1,0 +1,172 @@
+/// The answer a page builds.
+namespace abx
+
+@derive(Copy, Eq)
+enum Stage { Open, Answered, Failed }
+
+pub struct Response {
+    pub code: u16 = 200
+    pub content_type: str = ""
+    pub headers: Vec<(str, str)> = []
+    /// Complete `Set-Cookie` values.
+    pub cookies: Vec<str> = []
+    pub content: Vec<u8> = []
+    /// Why the page failed; logged, and shown only in development.
+    pub fault: str = ""
+    stage: Stage = .Open
+    insecure_cookies: bool = false
+}
+
+pub struct CookieOptions {
+    pub max_age: Option<u64> = .None
+    pub path: str = "/"
+    pub http_only: bool = true
+    pub same_site: http.SameSite = .Lax
+}
+
+pub fn Response.new(app: App) -> Response { Response { insecure_cookies: app.dev } }
+
+/// Whether the page should still be written: false after a redirect, JSON, text or a failure.
+pub fn Response.wants_page(r: Response) -> bool { r.stage is .Open }
+
+pub fn Response.status(mut r: Response, code: u16) {
+    r.code = if code >= 200 && code <= 599 { code } else { 500 }
+}
+
+/// Sets a header, replacing an earlier one. A name or value that is not allowed in HTTP is ignored,
+/// so page data can never add extra headers.
+pub fn Response.header(mut r: Response, name: str, value: str) {
+    let key = std.text.ascii_lower_str(name)
+    if !header_ok(key, value) || key == "set-cookie" || key == "content-length" || key == "transfer-encoding" || key == "connection" { return }
+    if key == "content-type" { r.content_type = value.clone(); return }
+    let kept: Vec<(str, str)> = []
+    for h in r.headers { if h.0 != key { kept.push(h.clone()) } }
+    kept.push((key, value.clone()))
+    r.headers = move kept
+}
+
+fn header_ok(name: str, value: str) -> bool {
+    if name.len() == 0 || http.token_end(name, 0, name.len()) != name.len() { return false }
+    for i in 0..value.len() { if value.byte(i) < 32 && value.byte(i) != '\t' || value.byte(i) == 127 { return false } }
+    true
+}
+
+/// Sets a cookie. `false` when the name or value has a character cookies cannot hold.
+pub fn Response.cookie(mut r: Response, name: str, value: str, options: CookieOptions) -> bool {
+    let attrs = http.CookieOptions {
+        path: options.path.clone(), max_age: options.max_age, same_site: options.same_site,
+        http_only: options.http_only, secure: !r.insecure_cookies,
+    }
+    match http.Cookie.format(name, value, attrs) {
+        .Some(line) => { r.cookies.push(line); true }
+        .None => false
+    }
+}
+
+pub fn Response.clear_cookie(mut r: Response, name: str) {
+    let _ = r.cookie(name, "", CookieOptions { max_age: .Some(0) })
+}
+
+/// Sends the visitor to another page of this site. Anything that would leave the site goes to `/`.
+pub fn Response.redirect(mut r: Response, path: str) {
+    let local = try { html.Url.parse_local(path)?.into_str() } catch { _ => "/" }
+    r.go(local)
+}
+
+/// Sends the visitor to another site. Never pass a value taken from the request.
+pub fn Response.redirect_external(mut r: Response, url: str) { r.go(url) }
+
+fn Response.go(mut r: Response, to: str) {
+    r.answer(303, "", [])
+    r.header("location", to)
+}
+
+fn Response.answer(mut r: Response, code: u16, kind: str, move content: Vec<u8>) {
+    r.code = code
+    r.content_type = kind.clone()
+    r.content = move content
+    r.stage = .Answered
+}
+
+pub fn Response.text(mut r: Response, body: str) {
+    let kind = if r.content_type.len() > 0 { r.content_type.clone() } else { "text/plain; charset=utf-8" }
+    r.answer(r.code, kind, std.bytes.of_str(body))
+}
+
+pub fn Response.json<T: std.Json>(mut r: Response, value: T) {
+    r.answer(r.code, "application/json; charset=utf-8", std.bytes.of_str(std.json.encode<T>(value)))
+}
+
+pub fn Response.bytes(mut r: Response, content_type: str, move content: Vec<u8>) {
+    r.answer(r.code, content_type, move content)
+}
+
+/// Answers 404 instead of this page.
+pub fn Response.not_found(mut r: Response) { r.plain_error(404) }
+
+pub fn Response.plain_error(mut r: Response, code: u16) {
+    r.answer(code, "text/html; charset=utf-8", std.bytes.of_str(error_page(code, "", "")))
+}
+
+pub fn Response.finish_page(mut r: Response, move out: Out, app: App, source: str) {
+    match out.finish(app.dev) {
+        .Err(why) => { r.page_failed(source, why) }
+        .Ok(h) => {
+            if h.is_empty() {
+                r.page_failed(source, "the page produced no HTML: it is empty, cut off or malformed. Run abx dev to see why")
+                return
+            }
+            let kind = if r.content_type.len() > 0 { r.content_type.clone() } else { "text/html; charset=utf-8" }
+            r.answer(r.code, kind, std.bytes.of_str(h.into_str()))
+        }
+    }
+}
+
+/// Called by generated code when a page fails.
+pub fn Response.page_failed(mut r: Response, source: str, why: str) {
+    let reason = if why.len() > 0 { why.clone() } else { "it failed, and it can fail in several ways: wrap the risky call in try { } catch { } to see which" }
+    r.fault = "site/$source: ${in_words(reason)}"
+    r.headers = []
+    r.cookies = []
+    r.answer(500, "text/html; charset=utf-8", [])
+    r.stage = .Failed
+}
+
+/// Blood's database errors are one word each; say what usually causes them.
+fn in_words(why: str) -> str {
+    let more = match why {
+        "Error.Usage" => "the database refused the query: check table and column names, and that each value has the column's type"
+        "Error.Decode" => "a column does not fit the struct it is read into: check the order and types of the fields"
+        "Error.NotFound" => "the query found no row"
+        "Error.Connection" => "the database cannot be reached"
+        "Error.Busy" | "Error.Timeout" => "the database is busy"
+        "Error.UniqueViolation" => "that value already exists in a column that must be unique"
+        "Error.ForeignKeyViolation" => "a row refers to one that does not exist"
+        "Error.Constraint" => "a value breaks a rule of the table"
+        _ => ""
+    }
+    if more.len() == 0 { return why.clone() }
+    "$more (sql.$why)"
+}
+
+pub fn Response.database_failed(mut r: Response, why: str) {
+    r.fault = "the database could not be opened: $why"
+    r.headers = []
+    r.answer(503, "text/html; charset=utf-8", [])
+    r.stage = .Failed
+}
+
+fn reason_of(code: u16) -> str {
+    match code {
+        400 => "Bad request", 403 => "Forbidden", 404 => "Page not found", 405 => "Method not allowed",
+        413 => "Request too large", 500 => "Something went wrong", 503 => "Busy, please try again", _ => "Error",
+    }
+}
+
+/// A small error page. `detail` is for development only.
+pub fn error_page(code: u16, detail: str, id: str) -> str {
+    let title = reason_of(code)
+    let more = if detail.len() > 0 { html"<pre>$detail</pre>" } else { html.Html.empty() }
+    let ref = if id.len() > 0 { html"<p><small>Reference: $id</small></p>" } else { html.Html.empty() }
+    html"<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>$title</title><style>body{font:16px/1.5 system-ui,sans-serif;max-width:44rem;margin:4rem auto;padding:0 1rem}pre{white-space:pre-wrap;background:#f4f4f4;color:#222;padding:1rem}</style></head><body><h1>$title</h1>$more$ref</body></html>".into_str()
+}

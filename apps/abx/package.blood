@@ -1,0 +1,10 @@
+/// The abx command.
+Package {
+    name: "abx_cli"
+    version: "0.1.0"
+    entry: "abx_cli.main"
+    deps: [
+        Dep { name: "abx_compiler" }
+        Dep { name: "toml", source: .Blood }
+    ]
+}

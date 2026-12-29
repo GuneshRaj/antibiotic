@@ -1,0 +1,107 @@
+/// The AWS Lambda host: takes one event at a time from Lambda's Runtime API. Understands payload
+/// format 2.0, which function URLs and API Gateway HTTP APIs send.
+namespace abx.lambda
+
+/// Lambda refuses a buffered response over 6 MB, and base64 adds a third.
+pub const MAX_REPLY: u64 = 4_000_000
+
+@derive(std.Json)
+struct Reply { statusCode: u16, headers: std.json.Value, cookies: Vec<str>, body: str, isBase64Encoded: bool }
+
+@derive(std.Json)
+struct Failure { errorMessage: str, errorType: str }
+
+fn text_of(v: std.json.Value, key: str) -> str {
+    if v.get_view(key) is .Some(x) { if x.as_str() is .Some(s) { return s } }
+    ""
+}
+
+/// Reads an event. The error says why it is not one we can answer.
+pub fn read_event(event: str, id: str) -> Result<abx.Request, str> {
+    let ev = std.json.Value.parse(event) catch { _ => return .Err("the event is not JSON") }
+    if text_of(ev, "version") != "2.0" { return .Err("unsupported event: use a function URL or an API Gateway HTTP API with payload format 2.0") }
+    let verb = ""
+    let remote = ""
+    if ev.get_view("requestContext") is .Some(rc) {
+        if rc.get_view("http") is .Some(h) { verb = text_of(h, "method"); remote = text_of(h, "sourceIp") }
+    }
+    if verb.len() == 0 { return .Err("the event has no HTTP method") }
+    let path = abx.decode_path(text_of(ev, "rawPath"))
+    let headers: Vec<(str, str)> = []
+    if ev.get_view("headers") is .Some(hs) {
+        match hs {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    if values.get(i).as_str() is .Some(v) { headers.push((std.text.ascii_lower_str(keys.get(i)), v)) }
+                }
+            }
+            _ => {}
+        }
+    }
+    if ev.get_view("cookies") is .Some(cs) {
+        let all: Vec<str> = []
+        for i in 0..cs.len() { if cs.at_view(i) is .Some(c) { if c.as_str() is .Some(s) { all.push(s) } } }
+        if all.len() > 0 { headers.push(("cookie", std.text.join(all, "; "))) }
+    }
+    let content = std.bytes.of_str(text_of(ev, "body"))
+    if ev.get_view("isBase64Encoded") is .Some(b) {
+        if b.as_bool() == .Some(true) {
+            content = std.enc.base64_decode_vec(content.view_of(), .Standard) catch { _ => return .Err("the body is not valid base64") }
+        }
+    }
+    let req = abx.Request { verb, malformed: path is .None, url_path: path ?? "/", query_text: text_of(ev, "rawQueryString"), headers, content, remote, request_id: id.clone() }
+    req.secure = (req.header("x-forwarded-proto") ?? "https") == "https"
+    .Ok(req)
+}
+
+fn is_text(kind: str) -> bool {
+    kind.starts_with("text/") || kind.starts_with("application/json") || kind.starts_with("application/xml") || kind.starts_with("image/svg")
+}
+
+pub fn write_reply(res: abx.Response, id: str, is_head: bool) -> str {
+    let head = "{\"x-request-id\":${std.json.encode(id)}"
+    if res.content_type.len() > 0 { head.push(",\"content-type\":${std.json.encode(res.content_type)}") }
+    for h in res.headers { head.push(",${std.json.encode(h.0)}:${std.json.encode(h.1)}") }
+    head.push("}")
+    let headers = std.json.Value.parse(head) ?? std.json.Value.Null
+    let plain = if is_text(res.content_type) { std.bytes.to_str(res.content.view_of()) catch { _ => "" } } else { "" }
+    let as_text = plain.len() > 0 || res.content.len() == 0
+    let body = if is_head { "" } else if as_text { plain } else { std.enc.base64_str(res.content.view_of(), .Standard) }
+    std.json.encode(Reply { statusCode: res.code, headers, cookies: res.cookies.clone(), body, isBase64Encoded: !as_text && !is_head })
+}
+
+/// Answers events until Lambda ends the process.
+pub fn run(set: abx.Settings, runtime_api: str) -> u8
+    needs { abx.Site, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio }
+{
+    let base = "http://$runtime_api/2018-06-01/runtime"
+    let forever = http.ClientTimeout { connect_ms: 0, headers_ms: 0, total_ms: 0, idle_ms: 0 }
+    let failures: u64 = 0
+    while failures < 5 {
+        try {
+            let next = http.Client.execute(http.ClientRequest.get("$base/invocation/next").with_timeout(forever))?.filter_status_ok()?
+            let id = next.headers.get("lambda-runtime-aws-request-id") ?? ""
+            let started = std.sys.Clock.now()
+            match read_event(next.text()?, id) {
+                .Err(why) => {
+                    std.sys.Stdio.eprintln("abx: $why")
+                    let _ = http.Client.execute(http.ClientRequest.post("$base/invocation/$id/error").with_json(Failure { errorMessage: why.clone(), errorType: "Antibiotic.BadEvent" }))?
+                }
+                .Ok(req) => {
+                    let verb = req.verb.clone()
+                    let path = req.url_path.clone()
+                    let res = abx.handle(req.clone_request(), set)
+                    abx.log_request(id, verb, path, res.code, started, res.fault)
+                    let _ = http.Client.execute(http.ClientRequest.post("$base/invocation/$id/response").with_json_body(write_reply(res, id, verb == "HEAD")))?
+                }
+            }
+            failures = 0
+        } catch {
+            e => {
+                failures += 1
+                std.sys.Stdio.eprintln("abx: Lambda runtime API: $e")
+            }
+        }
+    }
+    1
+}

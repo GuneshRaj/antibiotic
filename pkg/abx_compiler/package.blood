@@ -1,0 +1,6 @@
+/// The .abx transpiler: text in, Blood text and a line map out. Pure: no files, no clock.
+Package {
+    name: "abx_compiler"
+    version: "0.1.0"
+    caps: []
+}
