@@ -50,3 +50,7 @@ blood test
 ABX=$PWD/bin/abx python3 tests/cli.py
 ABX=$PWD/bin/abx python3 tests/e2e.py    # Linux; add --glibc without musl-dev
 ```
+
+## Licence
+
+[MIT](LICENSE). Blood is also MIT, copyright Anomaly.

@@ -23,7 +23,7 @@ Version 0.1 works on Linux: the transpiler, runtime, server host, Lambda host an
 | M5 Developer experience | `new`, `dev`, `check`, `build`, `routes`, `explain` and `doctor` done. Build errors show in the terminal, not yet in the browser |
 | M6 Database, sessions, forms | Done with SQLite and a local PostgreSQL. **Not tested with Supabase** |
 | M7 Hardening and real deployment | Crash recovery done; an 80-second load run, not the 1-hour one. Real AWS waits for the owner's go-ahead |
-| M8 Release preparation | Repository public. Licence, contributor guide and security policy still to do |
+| M8 Release preparation | Repository public, MIT licence added. Contributor guide and security policy still to do |
 
 Where this plan and the code differ, `docs/decisions.md` explains why, and the code is right. Its last section lists what version 0.1 leaves out.
 
