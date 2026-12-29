@@ -17,6 +17,7 @@ ASP-style `.abx` pages, transpiled to Blood, compiled to one native binary for a
 ```sh
 sh tools/build.sh                              # build bin/abx; always run after changing pkg/abx or docs/pages.md
 blood check && blood test && blood lint
+ABX=$PWD/bin/abx python3 tests/readme.py    # the README's examples; run after editing it
 ABX=$PWD/bin/abx python3 tests/cli.py       # messages and dev mode
 ABX=$PWD/bin/abx python3 tests/e2e.py       # both hosts; Linux
 ```
