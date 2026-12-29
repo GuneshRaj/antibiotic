@@ -4,7 +4,7 @@
 |---|---|
 | **Product** | Antibiotic (CLI command `abx`, page extension `.abx`) |
 | **One line** | ASP-style pages that compile through Blood into one native web binary, for a normal server or AWS Lambda |
-| **Owner** | Gunesh |
+| **Author and owner** | Gunesh Raj ([@GuneshRaj](https://github.com/GuneshRaj)) |
 | **Status** | Version 0.1 built, 29 December 2026. See "Where things stand" |
 | **Built on** | Blood `0.0.26` from `github.com/anomalyco/blood` (MIT) |
 | **Visibility** | Public since 29 December 2026, on the owner's instruction |

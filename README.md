@@ -290,6 +290,10 @@ ABX=$PWD/bin/abx python3 tests/cli.py
 ABX=$PWD/bin/abx python3 tests/e2e.py    # Linux; add --glibc without musl-dev
 ```
 
+## Author
+
+Created by [Gunesh Raj](https://github.com/GuneshRaj), built with [Claude](https://claude.com/claude-code).
+
 ## Licence
 
-[MIT](LICENSE). Blood is also MIT, copyright Anomaly.
+[MIT](LICENSE), copyright Gunesh Raj. Blood is also MIT, copyright Anomaly.
