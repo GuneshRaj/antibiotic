@@ -1,3 +1,7 @@
 * text=auto eol=lf
 # GitHub does not know Blood yet. This takes effect once its language list does.
 *.blood linguist-language=Blood
+# Tests and build scripts, kept out of the language bar so they do not stand in for the project.
+*.py linguist-detectable=false
+*.sh linguist-detectable=false
+Dockerfile linguist-detectable=false
