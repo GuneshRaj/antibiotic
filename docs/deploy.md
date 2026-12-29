@@ -32,7 +32,9 @@ The program must be built for Linux with a static C library:
 
   This was tested on Linux building for arm64. **It has not been tried on a Mac yet.**
 
-Create a function with runtime `provided.al2023`, handler `bootstrap`, the same architecture and a function URL, or run `sam deploy --guided --template-file dist/template.yaml`. Function URLs and API Gateway HTTP APIs work; REST APIs and load balancers do not. Answers are limited to 4 MB.
+To put the example online with the AWS CLI, run `sh tools/deploy-lambda.sh`; add `remove` to take everything down again. It has been tested against a simulated AWS.
+
+For your own site, create a function with runtime `provided.al2023`, handler `bootstrap`, the same architecture and a function URL, or run `sam deploy --guided --template-file dist/template.yaml`. Function URLs and API Gateway HTTP APIs work; REST APIs and load balancers do not. Answers are limited to 4 MB.
 
 SQLite on Lambda is only useful for read-only data, because each copy of the function has its own disk.
 
